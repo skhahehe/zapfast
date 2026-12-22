@@ -858,11 +858,6 @@ pub enum Command {
         card: Option<usize>,
         path: PathBuf,
     },
-    /// Resolves a drag's saved file off the window thread, without reading its contents.
-    PrepareAttachmentDrag {
-        request: u64,
-        path: PathBuf,
-    },
     /// Opens the log, or shows it in its folder, off the interface thread;
     /// only a failure reports back.
     OpenLog(PathBuf),
@@ -1364,11 +1359,6 @@ pub enum Event {
     LinkPreview {
         url: String,
         preview: Option<crate::model::ComposedPreview>,
-    },
-    /// The account-local file preparation result for a still-held attachment drag.
-    PreparedAttachmentDrag {
-        request: u64,
-        result: Result<PathBuf, String>,
     },
     InteractiveReplyState {
         chat: ChatId,
