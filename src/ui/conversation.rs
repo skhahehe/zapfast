@@ -2815,6 +2815,8 @@ struct View<'a> {
     interactive_pending: &'a HashSet<(ChatId, String)>,
     /// Whether this chat is selecting whole messages.
     selecting: bool,
+    /// [`crate::settings::Settings::select_hold`], in seconds.
+    select_hold: f64,
     anchor: Option<&'a str>,
     /// Open this message's context menu (`App::open_message_menu`).
     open_menu: Option<&'a str>,
@@ -3294,6 +3296,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             .selection
             .as_ref()
             .is_some_and(|(selected_chat, _)| *selected_chat == chat.id),
+        select_hold: f64::from(app.settings.select_hold),
         anchor: if conversation.loading_older || conversation.fetching_phone {
             None
         } else {
@@ -5317,6 +5320,22 @@ fn bubble(
         }
         reply_on_double_click(&strip, message, actions);
     }
+    let slide = match previous {
+        Some(rect) if !view.selecting => {
+            let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range());
+            reply_on_swipe(
+                ui,
+                row,
+                rect,
+                &chat_palette,
+                message,
+                view.select_hold,
+                actions,
+            )
+        }
+        _ => 0.0,
+    };
+    let slide_from = ui.painter().add(egui::Shape::Noop);
     let mut response = None;
     ui.with_layout(
         Layout::top_down(if own { Align::Max } else { Align::Min }),
@@ -5432,6 +5451,16 @@ fn bubble(
             }
         },
     );
+    if slide != 0.0 {
+        let slide_to = ui.painter().add(egui::Shape::Noop);
+        ui.ctx().graphics_mut(|graphics| {
+            graphics.entry(ui.layer_id()).transform_range(
+                slide_from,
+                slide_to,
+                egui::emath::TSTransform::from_translation(vec2(slide, 0.0)),
+            );
+        });
+    }
     response
 }
 
@@ -5463,6 +5492,12 @@ impl egui::plugin::Plugin for SelectionLeash {
             self.holding = false;
             return;
         };
+        // A file dragged out of a message keeps the button down for the
+        // whole drag: the pointer must reach the chat list to open a chat.
+        if !input.hovered_files.is_empty() {
+            self.holding = false;
+            return;
+        }
         // The chat list's resize handle reaches into the view from its left
         // edge, as the scroll bar does on the right. Leashing a drag of the
         // handle pinned the pointer, and the list's edge, just inside the
@@ -5500,6 +5535,54 @@ impl egui::plugin::Plugin for SelectionLeash {
         for index in gone.into_iter().rev() {
             input.events.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_leash_tests {
+    use super::*;
+    use egui::plugin::Plugin as _;
+
+    #[test]
+    fn a_file_drag_out_is_not_leashed_to_the_view() {
+        let view = Rect::from_min_max(egui::pos2(352.0, 0.0), egui::pos2(1180.0, 780.0));
+        let ctx = egui::Context::default();
+        let mut leash = SelectionLeash::new(std::sync::Arc::new(std::sync::Mutex::new(Some(view))));
+        let press = egui::Event::PointerButton {
+            pos: egui::pos2(540.0, 230.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut input = egui::RawInput {
+            events: vec![press],
+            ..Default::default()
+        };
+        leash.input_hook(&ctx, &mut input);
+        let outside = egui::pos2(200.0, 316.0);
+        let mut moved = |files: bool| {
+            let mut input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(outside)],
+                hovered_files: if files {
+                    vec![egui::HoveredFile::default()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            leash.input_hook(&ctx, &mut input);
+            input.events[0].clone()
+        };
+        assert_ne!(
+            moved(false),
+            egui::Event::PointerMoved(outside),
+            "a selection is leashed"
+        );
+        assert_eq!(
+            moved(true),
+            egui::Event::PointerMoved(outside),
+            "a file drag is not"
+        );
     }
 }
 
@@ -5758,6 +5841,502 @@ fn reply_on_double_click(response: &egui::Response, message: &Message, actions: 
         && !matches!(message.content, Content::Revoked | Content::Call { .. })
     {
         actions.push(Action::Reply(message.id.clone()));
+    }
+}
+
+/// How far a trackpad swipe over a row must be when the fingers lift for it
+/// to reply, in points.
+const SWIPE_REPLY_DISTANCE: f32 = 90.0;
+/// A pause this long between scroll events ends a swipe that sent no phases.
+const SWIPE_REPLY_GAP: f64 = 0.3;
+/// macOS reports the coasting after a flick as a new touch, this soon after the lift.
+const SWIPE_COAST_GAP: f64 = 0.1;
+
+/// One horizontal trackpad gesture over the message list.
+#[derive(Clone, Copy, Default)]
+struct Swipe {
+    /// Horizontal travel since the gesture began, positive toward the right.
+    x: f32,
+    /// Vertical travel, so a scroll that drifts sideways never replies.
+    y: f32,
+    /// The platform reports when the fingers touch and lift, so only a lift
+    /// ends the gesture; elsewhere a pause does.
+    phased: bool,
+    /// The gesture turned out to be a scroll: it does nothing more.
+    scroll: bool,
+    /// The gesture ended; the momentum that follows is not the reader's.
+    ended: bool,
+    /// The coasting after the lift has begun, so the next touch is the reader's.
+    coasted: bool,
+    last: f64,
+}
+
+impl Swipe {
+    /// Whether the fingers are still on a sideways swipe at `now`.
+    fn active(&self, now: f64) -> bool {
+        !self.scroll && !self.ended && (self.phased || now - self.last <= SWIPE_REPLY_GAP)
+    }
+
+    /// Ends the gesture, replying when it was let go past the reply point.
+    fn end(&mut self, toward: f32) -> bool {
+        let replies = !self.scroll && !self.ended && self.x * toward >= SWIPE_REPLY_DISTANCE;
+        self.ended = true;
+        replies
+    }
+}
+
+/// Moves `swipe` on by one scroll event at `now`, returning whether it now
+/// replies: only as the fingers lift past the reply point, so pulling back
+/// before letting go cancels. `toward` is the sign of travel that replies:
+/// the row's own side toward the middle.
+fn advance_swipe(
+    swipe: &mut Swipe,
+    delta: Vec2,
+    phase: egui::TouchPhase,
+    now: f64,
+    toward: f32,
+) -> bool {
+    if phase == egui::TouchPhase::Start
+        && swipe.ended
+        && !swipe.coasted
+        && now - swipe.last < SWIPE_COAST_GAP
+    {
+        swipe.coasted = true;
+        swipe.last = now;
+        return false;
+    }
+    if phase == egui::TouchPhase::Start || (!swipe.phased && now - swipe.last > SWIPE_REPLY_GAP) {
+        *swipe = Swipe {
+            phased: phase == egui::TouchPhase::Start,
+            ..Swipe::default()
+        };
+    }
+    swipe.last = now;
+    if swipe.ended || swipe.scroll {
+        return false;
+    }
+    swipe.x += delta.x;
+    swipe.y += delta.y.abs();
+    if swipe.y > swipe.x.abs() && swipe.y > 8.0 {
+        swipe.scroll = true;
+        return false;
+    }
+    matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) && swipe.end(toward)
+}
+
+/// A wheel event's travel in points. X11 touchpads report lines, as egui's
+/// scrolling counts them.
+fn wheel_points(unit: egui::MouseWheelUnit, delta: Vec2, line: f32, page: f32) -> Vec2 {
+    match unit {
+        egui::MouseWheelUnit::Point => delta,
+        egui::MouseWheelUnit::Line => delta * line,
+        egui::MouseWheelUnit::Page => delta * page,
+    }
+}
+
+/// How far the bubble follows a swipe of `travel` toward the middle: one to
+/// one up to the reply, then with growing resistance.
+fn slide_for(travel: f32) -> f32 {
+    let travel = travel.max(0.0);
+    if travel <= SWIPE_REPLY_DISTANCE {
+        travel
+    } else {
+        SWIPE_REPLY_DISTANCE + (travel - SWIPE_REPLY_DISTANCE) * 0.25
+    }
+}
+
+/// Replies to the message under the pointer when two fingers swipe it on the
+/// trackpad toward the middle of the chat (#542), right on theirs and left on
+/// one's own, and let go past the reply point. The bubble follows the fingers with a reply arrow in the space
+/// it leaves, and springs back when they lift. Returns how far to draw the
+/// row shifted this frame.
+fn reply_on_swipe(
+    ui: &egui::Ui,
+    row: Rect,
+    bubble: Rect,
+    palette: &Palette,
+    message: &Message,
+    hold: f64,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    let toward = if message.from_me { -1.0 } else { 1.0 };
+    let slide_id = egui::Id::unique(("swipe-reply-slide", &message.id));
+    let (now, dt) = ui.input(|input| (input.time, input.stable_dt));
+    let mut target = None;
+    // A carousel scrolls sideways under the fingers instead.
+    let carousel = matches!(&message.content, Content::Interactive { card: Some(card), .. } if !card.carousel.is_empty());
+    if !matches!(message.content, Content::Revoked | Content::Call { .. })
+        && ui.rect_contains_pointer(row)
+        && !(carousel && ui.rect_contains_pointer(bubble))
+    {
+        let id = egui::Id::unique("swipe-reply");
+        let mut swipe = ui
+            .ctx()
+            .data(|data| data.get_temp::<Swipe>(id))
+            .unwrap_or_default();
+        let events = ui.input(|input| input.events.clone());
+        let line = ui
+            .ctx()
+            .options(|options| options.input_options.line_scroll_speed);
+        let mut replies = false;
+        for event in events {
+            if let egui::Event::MouseWheel {
+                unit, delta, phase, ..
+            } = event
+            {
+                let delta = wheel_points(unit, delta, line, row.height());
+                replies |= advance_swipe(&mut swipe, delta, phase, now, toward);
+            }
+        }
+        // Without phases, the pause after the last event is the lift.
+        if !swipe.phased && !swipe.ended && now - swipe.last > SWIPE_REPLY_GAP {
+            replies |= swipe.end(toward);
+        }
+        if replies {
+            actions.push(Action::Reply(message.id.clone()));
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(id, swipe));
+        if swipe.active(now) {
+            target = Some(slide_for(swipe.x * toward));
+            // Ends a swipe without phases once its events stop.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(SWIPE_REPLY_GAP));
+        }
+    }
+    if !matches!(message.content, Content::Revoked | Content::Call { .. })
+        && let Some(travel) = reply_on_drag(ui, bubble, message, toward, hold, actions)
+    {
+        target = Some(slide_for(travel));
+    }
+    let previous = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(slide_id))
+        .unwrap_or(0.0);
+    let slide = match target {
+        Some(target) => target,
+        // Springs back over about a tenth of a second.
+        None => {
+            let eased = previous * (-dt * 25.0).exp();
+            if eased < 0.5 { 0.0 } else { eased }
+        }
+    };
+    if slide == 0.0 {
+        if previous != 0.0 {
+            ui.ctx().data_mut(|data| data.remove::<f32>(slide_id));
+        }
+        return 0.0;
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(slide_id, slide));
+    // The arrow fills in as the swipe nears the reply point, and turns
+    // solid once letting go would reply.
+    let progress = (slide / SWIPE_REPLY_DISTANCE).min(1.0);
+    let armed = target.is_some() && progress >= 1.0;
+    let edge = if message.from_me {
+        bubble.right()
+    } else {
+        bubble.left()
+    };
+    let at = egui::pos2(edge + toward * (slide * 0.5).max(16.0), bubble.center().y);
+    let at = Rect::from_center_size(at, Vec2::splat(28.0));
+    let (fill, icon) = if armed {
+        (palette.accent, palette.surface)
+    } else {
+        (
+            palette.surface.gamma_multiply(progress),
+            palette.accent.gamma_multiply(progress),
+        )
+    };
+    ui.painter().circle_filled(at.center(), 14.0, fill);
+    theme::paint_icon(ui, Icon::Reply, at, 18.0, icon);
+    ui.ctx().request_repaint();
+    slide * toward
+}
+
+/// How far a press moves before it is read as a reply drag or not, in points.
+const DRAG_REPLY_DECIDE: f32 = 6.0;
+
+/// A primary press on a bubble, which may drag it toward a reply.
+#[derive(Clone, Copy)]
+struct Grab {
+    origin: egui::Pos2,
+    at: f64,
+    /// Decided once the press moves: whether this drag replies.
+    replies: Option<bool>,
+}
+
+/// Whether a press that has moved by `moved`, `held` seconds after it went
+/// down, drags toward a reply: sooner than `hold`, nearly level toward the
+/// middle, and within `band` points of its row, so a quick sweep across
+/// messages still selects their text.
+fn grab_replies(moved: Vec2, held: f64, hold: f64, band: f32, toward: f32) -> Option<bool> {
+    (moved.length() >= DRAG_REPLY_DECIDE)
+        .then(|| held < hold && moved.x * toward > 2.0 * moved.y.abs() && moved.y.abs() <= band)
+}
+
+/// Gives the current press drag to a reply drag (`true`) or a file drag out
+/// (`false`), unless the other already has it. A new press clears the claim.
+fn claim_press_drag(ctx: &egui::Context, reply: bool) -> bool {
+    let id = egui::Id::unique("press-drag-claim");
+    ctx.data_mut(|data| *data.get_temp_mut_or(id, reply) == reply)
+}
+
+/// Replies to a message dragged toward the middle with the mouse straight
+/// after pressing it, for computers without a trackpad. Pressing and holding
+/// first leaves the drag to text selection, and attachments that already drag
+/// out as files keep doing so. Returns the travel while the drag is on.
+fn reply_on_drag(
+    ui: &egui::Ui,
+    bubble: Rect,
+    message: &Message,
+    toward: f32,
+    hold: f64,
+    actions: &mut Vec<Action>,
+) -> Option<f32> {
+    let ctx = ui.ctx();
+    let id = egui::Id::unique(("drag-reply", &message.id));
+    let (pressed, released, origin, pos, now) = ui.input(|input| {
+        let pointer = &input.pointer;
+        (
+            pointer.primary_pressed(),
+            pointer.primary_released(),
+            pointer.press_origin(),
+            pointer.latest_pos(),
+            input.time,
+        )
+    });
+    if pressed && let Some(origin) = origin.filter(|origin| bubble.contains(*origin)) {
+        ctx.data_mut(|data| {
+            data.remove::<bool>(egui::Id::unique("press-drag-claim"));
+            data.insert_temp(
+                id,
+                Grab {
+                    origin,
+                    at: now,
+                    replies: None,
+                },
+            );
+        });
+    }
+    let mut grab = ctx.data(|data| data.get_temp::<Grab>(id))?;
+    let moved = pos.unwrap_or(grab.origin) - grab.origin;
+    let band = (bubble.height() / 2.0).max(24.0);
+    if grab.replies.is_none() {
+        grab.replies = grab_replies(moved, now - grab.at, hold.clamp(0.1, 2.0), band, toward)
+            .map(|replies| replies && claim_press_drag(ctx, true));
+    } else if grab.replies == Some(true) && moved.y.abs() > band {
+        // Leaving the row's height gives up the reply; the bubble springs back.
+        grab.replies = Some(false);
+    }
+    if released || !ui.input(|input| input.pointer.primary_down()) {
+        ctx.data_mut(|data| data.remove::<Grab>(id));
+        if released && grab.replies == Some(true) && moved.x * toward >= SWIPE_REPLY_DISTANCE {
+            actions.push(Action::Reply(message.id.clone()));
+        }
+        return None;
+    }
+    ctx.data_mut(|data| data.insert_temp(id, grab));
+    if grab.replies != Some(true) {
+        return None;
+    }
+    // The press began a text selection; the drag is a reply instead.
+    ctx.plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .clear_selection();
+    Some(moved.x * toward)
+}
+
+#[cfg(test)]
+mod swipe_reply_tests {
+    use super::*;
+    use egui::TouchPhase::{End, Move, Start};
+
+    fn run(events: &[(f32, f32, egui::TouchPhase, f64)], toward: f32) -> usize {
+        let mut swipe = Swipe::default();
+        events
+            .iter()
+            .filter(|(x, y, phase, at)| {
+                advance_swipe(&mut swipe, vec2(*x, *y), *phase, *at, toward)
+            })
+            .count()
+    }
+
+    /// A trackpad swipe of `steps` moves of `x` points, lifted at the end.
+    fn swipe(x: f32, steps: u32) -> Vec<(f32, f32, egui::TouchPhase, f64)> {
+        let mut events = vec![(0.0, 0.0, Start, 0.0)];
+        events.extend((1..=steps).map(|step| (x, 0.5, Move, f64::from(step) * 0.01)));
+        events.push((0.0, 0.0, End, f64::from(steps + 1) * 0.01));
+        events
+    }
+
+    #[test]
+    fn letting_go_past_the_reply_point_replies_once() {
+        assert_eq!(run(&swipe(10.0, 20), 1.0), 1, "theirs, swiped right");
+        assert_eq!(run(&swipe(-10.0, 20), -1.0), 1, "one's own, swiped left");
+        assert_eq!(
+            run(&swipe(-10.0, 20), 1.0),
+            0,
+            "theirs, swiped away from the middle"
+        );
+        assert_eq!(
+            run(&swipe(10.0, 5), 1.0),
+            0,
+            "let go short of the reply point"
+        );
+    }
+
+    #[test]
+    fn nothing_replies_before_the_fingers_lift() {
+        let mut events = swipe(10.0, 20);
+        events.pop();
+        assert_eq!(run(&events, 1.0), 0);
+    }
+
+    #[test]
+    fn pulling_back_before_letting_go_cancels() {
+        let mut events = swipe(10.0, 20);
+        let end = events.pop().unwrap();
+        events.extend((1..=15).map(|step| (-10.0, 0.0, Move, 0.3 + f64::from(step) * 0.01)));
+        events.push((end.0, end.1, End, 0.5));
+        assert_eq!(run(&events, 1.0), 0);
+    }
+
+    #[test]
+    fn a_scroll_or_momentum_never_replies() {
+        let mut scroll = vec![(0.0, 0.0, Start, 0.0)];
+        scroll.extend((1..=20).map(|step| (6.0, 12.0, Move, f64::from(step) * 0.01)));
+        scroll.push((0.0, 0.0, End, 0.3));
+        assert_eq!(run(&scroll, 1.0), 0, "mostly vertical");
+        let momentum = [
+            (0.0, 0.0, Start, 0.0),
+            (40.0, 0.0, Move, 0.01),
+            (0.0, 0.0, End, 0.02),
+            (40.0, 0.0, Move, 0.03),
+            (40.0, 0.0, Move, 0.04),
+        ];
+        assert_eq!(
+            run(&momentum, 1.0),
+            0,
+            "carried on after the fingers lifted"
+        );
+    }
+
+    /// macOS opens the coasting after a flick with a touch of its own.
+    #[test]
+    fn coasting_after_a_flick_is_not_a_second_swipe() {
+        let mut events = swipe(10.0, 20);
+        let lift = events.last().unwrap().3;
+        events.push((0.0, 0.0, Start, lift + 0.01));
+        events.extend((1..=10).map(|step| (40.0, 0.0, Move, lift + 0.01 + f64::from(step) * 0.01)));
+        events.push((0.0, 0.0, End, lift + 0.2));
+        assert_eq!(run(&events, 1.0), 1);
+        let mut state = Swipe::default();
+        for (x, y, phase, at) in &events {
+            advance_swipe(&mut state, vec2(*x, *y), *phase, *at, 1.0);
+        }
+        assert!(
+            !state.active(lift + 0.2),
+            "the bubble stays put while it coasts"
+        );
+        events.extend(
+            swipe(10.0, 20)
+                .into_iter()
+                .map(|(x, y, p, at)| (x, y, p, at + lift + 1.0)),
+        );
+        assert_eq!(run(&events, 1.0), 2, "the next real swipe still replies");
+    }
+
+    #[test]
+    fn a_pause_ends_a_swipe_without_phases() {
+        let mut swipe = Swipe::default();
+        for at in [0.0, 0.05] {
+            assert!(!advance_swipe(&mut swipe, vec2(50.0, 0.0), Move, at, 1.0));
+        }
+        assert!(swipe.active(0.2));
+        assert!(!swipe.active(0.5), "the pause is the lift");
+        assert!(swipe.end(1.0));
+        assert!(!swipe.end(1.0), "once");
+    }
+
+    #[test]
+    fn a_resting_finger_keeps_a_phased_swipe() {
+        let mut swipe = Swipe::default();
+        advance_swipe(&mut swipe, Vec2::ZERO, Start, 0.0, 1.0);
+        advance_swipe(&mut swipe, vec2(50.0, 0.0), Move, 0.01, 1.0);
+        assert!(swipe.active(2.0));
+        assert!(!advance_swipe(&mut swipe, vec2(50.0, 0.0), Move, 2.0, 1.0));
+        assert!(advance_swipe(&mut swipe, Vec2::ZERO, End, 2.01, 1.0));
+    }
+
+    #[test]
+    fn a_quick_press_dragged_toward_the_middle_replies() {
+        assert_eq!(
+            grab_replies(vec2(3.0, 0.0), 0.0, 0.4, 24.0, 1.0),
+            None,
+            "not moved yet"
+        );
+        assert_eq!(
+            grab_replies(vec2(10.0, 2.0), 0.1, 0.4, 24.0, 1.0),
+            Some(true)
+        );
+        assert_eq!(
+            grab_replies(vec2(-10.0, 2.0), 0.1, 0.4, 24.0, -1.0),
+            Some(true),
+            "one's own"
+        );
+        assert_eq!(
+            grab_replies(vec2(-10.0, 2.0), 0.1, 0.4, 24.0, 1.0),
+            Some(false),
+            "away"
+        );
+        assert_eq!(
+            grab_replies(vec2(4.0, 10.0), 0.1, 0.4, 24.0, 1.0),
+            Some(false),
+            "down selects"
+        );
+        assert_eq!(
+            grab_replies(vec2(10.0, 0.0), 0.5, 0.4, 24.0, 1.0),
+            Some(false),
+            "held selects"
+        );
+        assert_eq!(
+            grab_replies(vec2(40.0, 30.0), 0.1, 0.4, 24.0, 1.0),
+            Some(false),
+            "a slant selects"
+        );
+        assert_eq!(
+            grab_replies(vec2(369.0, 107.0), 0.0, 0.4, 24.0, 1.0),
+            Some(false),
+            "a sweep across rows"
+        );
+    }
+
+    #[test]
+    fn a_swipe_counted_in_lines_travels_as_far_as_in_points() {
+        // Three lines at egui's 40 points a line pass the reply point.
+        let mut swipe = Swipe::default();
+        let lines = wheel_points(
+            egui::MouseWheelUnit::Line,
+            egui::vec2(3.0, 0.0),
+            40.0,
+            600.0,
+        );
+        advance_swipe(&mut swipe, lines, Move, 0.0, 1.0);
+        assert!(swipe.end(1.0));
+        let points = egui::vec2(5.0, 1.0);
+        assert_eq!(
+            wheel_points(egui::MouseWheelUnit::Point, points, 40.0, 600.0),
+            points
+        );
+    }
+
+    #[test]
+    fn the_bubble_follows_the_fingers_then_resists() {
+        assert_eq!(slide_for(-20.0), 0.0);
+        assert_eq!(slide_for(45.0), 45.0);
+        assert_eq!(
+            slide_for(SWIPE_REPLY_DISTANCE + 40.0),
+            SWIPE_REPLY_DISTANCE + 10.0
+        );
     }
 }
 
@@ -7934,6 +8513,7 @@ pub(crate) fn list_menu(
         copy_rows: Some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
         selecting: false,
+        select_hold: 0.4,
         motion_playing: None,
         starred: marks.starred.then_some(&stars),
         pins: app.pins.get(&message.chat),
@@ -11061,6 +11641,123 @@ pub(crate) fn thumbnail_uri(ctx: &egui::Context, chat: &str, id: &str, bytes: &[
 /// Default image bounds based on [`CARD_WIDTH`].
 pub(crate) const PICTURE_WIDTH: f32 = CARD_WIDTH;
 pub(crate) const PICTURE_HEIGHT: f32 = 440.0;
+
+/// Retains clicks while allowing a primary-button file drag on supported desktops.
+fn attachment_drag_sense() -> Sense {
+    if crate::file_drag::SUPPORTED {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    }
+}
+
+/// Queues a native file drag when this attachment's primary-button drag begins.
+fn attachment_drag(response: &egui::Response, path: &Path, actions: &mut Vec<Action>) {
+    if crate::file_drag::SUPPORTED
+        && response.drag_started_by(egui::PointerButton::Primary)
+        && claim_press_drag(&response.ctx, false)
+    {
+        actions.push(Action::DragAttachment(path.to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod attachment_drag_tests {
+    use super::*;
+
+    #[test]
+    fn a_primary_drag_queues_a_file_copy_without_activating_the_picture() {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let path = Path::new("fixture.png");
+        let mut rect = Rect::NOTHING;
+        let mut clicked = false;
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (area, response) =
+                        ui.allocate_exact_size(vec2(120.0, 120.0), attachment_drag_sense());
+                    rect = area;
+                    clicked |= response.clicked();
+                    attachment_drag(&response, path, &mut actions);
+                },
+            );
+            output.textures_delta.clear();
+            rect
+        };
+        let area = frame(vec![]);
+        frame(vec![
+            egui::Event::PointerMoved(area.center()),
+            egui::Event::PointerButton {
+                pos: area.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        frame(vec![egui::Event::PointerMoved(
+            area.center() + vec2(25.0, 0.0),
+        )]);
+        assert!(!clicked);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(&actions[0], Action::DragAttachment(file) if file == path));
+    }
+    /// The decode-failure tile exports its file on drag and opens on a click.
+    #[test]
+    fn an_unavailable_picture_drags_without_opening_and_still_opens_on_click() {
+        let ctx = egui::Context::default();
+        let path = PathBuf::from("corrupt-fixture.png");
+        let mut actions = Vec::new();
+        let mut frame = |events| {
+            let mut rect = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    rect = unavailable_picture(
+                        ui,
+                        crate::i18n::Locale::English,
+                        Palette::dark(),
+                        &path,
+                        vec2(120.0, 120.0),
+                        6.0,
+                        &mut actions,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            rect
+        };
+        let area = frame(vec![]);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![
+            egui::Event::PointerMoved(area.center()),
+            press(area.center(), true),
+        ]);
+        let end = area.center() + vec2(25.0, 0.0);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        frame(vec![press(end, false)]);
+        frame(vec![
+            egui::Event::PointerMoved(area.center()),
+            press(area.center(), true),
+        ]);
+        frame(vec![press(area.center(), false)]);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(&actions[0], Action::DragAttachment(file) if file == &path));
+        assert!(matches!(&actions[1], Action::OpenFile(file) if file == &path));
+    }
+}
 const STICKER_SIDE: f32 = 180.0;
 /// Height of a header row, the chat list's and the conversation's alike, so
 /// their titles share a centre line.
@@ -11113,6 +11810,35 @@ fn frame_size(
         },
     };
     fit_picture(w, h, max_width, max_height)
+}
+
+/// Keeps a downloaded picture usable for opening and dragging after decode failure.
+fn unavailable_picture(
+    ui: &mut egui::Ui,
+    locale: crate::i18n::Locale,
+    palette: Palette,
+    path: &Path,
+    size: Vec2,
+    radius: f32,
+    actions: &mut Vec<Action>,
+) -> Rect {
+    let (rect, response) = ui.allocate_exact_size(size, attachment_drag_sense());
+    attachment_drag(&response, path, actions);
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, radius, palette.surface);
+        theme::paint_icon(ui, Icon::CircleAlert, rect, 24.0, palette.danger);
+        paint_tile_notice(
+            ui,
+            rect,
+            rect.center().y + 24.0,
+            crate::i18n::gettext(locale, "Could not display this picture. Click to open it."),
+            palette.secondary,
+        );
+    }
+    if response.clicked() {
+        actions.push(Action::OpenFile(path.to_path_buf()));
+    }
+    rect
 }
 
 /// Draws an image or sticker, using its preview until downloaded. Returns its width.
@@ -11219,9 +11945,10 @@ fn picture(
                     image
                         .fit_to_exact_size(size)
                         .corner_radius(if sticker.is_some() { 0.0 } else { radius })
-                        .sense(Sense::click()),
+                        .sense(attachment_drag_sense()),
                 );
                 let rect = response.rect;
+                attachment_drag(&response, path, actions);
                 if response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -11281,25 +12008,7 @@ fn picture(
             }
             Err(_) => {
                 let size = frame_size(media, None, max_width, max_height);
-                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                if ui.is_rect_visible(rect) {
-                    ui.painter().rect_filled(rect, radius, palette.surface);
-                    theme::paint_icon(ui, Icon::CircleAlert, rect, 24.0, palette.danger);
-                    paint_tile_notice(
-                        ui,
-                        rect,
-                        rect.center().y + 24.0,
-                        crate::i18n::gettext(
-                            view.locale,
-                            "Could not display this picture. Click to open it.",
-                        ),
-                        palette.secondary,
-                    );
-                }
-                if response.clicked() {
-                    actions.push(Action::OpenFile(path.clone()));
-                }
-                rect
+                unavailable_picture(ui, view.locale, palette, path, size, radius, actions)
             }
         };
     }
@@ -11639,7 +12348,25 @@ fn video(
         limit,
         PICTURE_HEIGHT.min(limit * 1.3),
     );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if media.path.is_some() {
+            attachment_drag_sense()
+        } else {
+            Sense::click()
+        },
+    );
+    if let Some(path) = &media.path {
+        attachment_drag(&response, path, actions);
+    }
+    #[cfg(any(test, feature = "demo"))]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            bubble_id(&message.chat, &message.id).with("drag-media"),
+            rect,
+        )
+    });
+
     let playing = match (&media.path, gif) {
         (Some(path), true) => Some(animation::frame(
             ui,
@@ -12087,7 +12814,25 @@ fn video_note(
 ) -> f32 {
     use crate::video::State;
     let palette = view.palette;
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(NOTE_SIDE), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(NOTE_SIDE),
+        if media.path.is_some() {
+            attachment_drag_sense()
+        } else {
+            Sense::click()
+        },
+    );
+    if let Some(path) = &media.path {
+        attachment_drag(&response, path, actions);
+    }
+    #[cfg(any(test, feature = "demo"))]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            bubble_id(&message.chat, &message.id).with("drag-media"),
+            rect,
+        )
+    });
+
     let status = media
         .path
         .as_ref()
@@ -12254,6 +12999,7 @@ fn attachment_name_width(card: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Draws a document attachment with its download, open and native-drag controls.
 fn attachment(
     ui: &mut egui::Ui,
     view: &View<'_>,
@@ -12359,9 +13105,16 @@ fn attachment(
         .interact(
             response.rect,
             ui.scope_id().with(("attachment", &message.id)),
-            Sense::click(),
+            if media.path.is_some() {
+                attachment_drag_sense()
+            } else {
+                Sense::click()
+            },
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(path) = &media.path {
+        attachment_drag(&response, path, actions);
+    }
     let response = if cut {
         response.on_hover_text(title)
     } else {
@@ -14692,6 +15445,7 @@ END:VCARD"
             copy_rows: Some(app.copy_rows.as_ref()),
             download_progress: None,
             selecting: false,
+            select_hold: 0.4,
             motion_playing: None,
             starred: None,
             pins: None,

@@ -1,0 +1,65 @@
+name: Windows gesture demo
+
+on:
+  push:
+    branches: [demo/windows-gestures]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-demo
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  demo:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --locked --release --features demo
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/zapfast.exe LICENSE THIRD-PARTY-NOTICES.md dist/
+          printf '@echo off\r\nstart "" "%%~dp0zapfast.exe" --demo --demo-page photos\r\n' > "dist/Start ZapFast Demo.bat"
+          cat "dist/Start ZapFast Demo.bat"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zapfast-windows-gesture-demo
+          path: dist
+      - name: Open the demo once
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          dist/zapfast.exe --demo --demo-page photos --demo-shot shot.png --demo-shot-delay 8000
+          test -s shot.png
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: demo-screenshot
+          path: shot.png
+          if-no-files-found: ignore
+
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        command:
+          - clippy --locked --all-targets --all-features -- -D warnings
+          - test --locked --all-targets --all-features
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo ${{ matrix.command }}

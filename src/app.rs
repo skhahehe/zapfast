@@ -505,7 +505,13 @@ pub struct UnreadRow {
     pub open: bool,
 }
 
+/// How long dragged files rest over a chat in the list before it opens.
+pub const SPRING_LOAD: f64 = 0.6;
+
 pub struct App {
+    attachment_drag_request: Option<(AccountId, u64, PathBuf)>,
+    attachment_drag_ready: Option<PathBuf>,
+    attachment_drag_sequence: u64,
     pub dirs: AppDirs,
     pub settings: Settings,
     /// Writes settings and the account roster on a thread of its own, so
@@ -657,6 +663,12 @@ pub struct App {
     pub(crate) sweep: Option<Sweep>,
     /// Whether files are being dragged over the window.
     pub dropping: bool,
+    /// Where files being dragged over the window are, when the platform can
+    /// say. The window gets no pointer moves during such a drag.
+    pub drop_pointer: Option<egui::Pos2>,
+    /// The chat that dragged files rest over, and since when, so it opens
+    /// after [`SPRING_LOAD`] for the drop (as Finder opens a folder).
+    drop_hover: Option<(ChatId, f64)>,
     /// Where the Ctrl/Cmd+V shortcut stands across frames.
     paste_keys: PasteKeys,
     /// The paste the composer menu queued, and the draft that asked for it.
@@ -1678,6 +1690,9 @@ impl App {
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let tray_lockable = settings.app_lock_hash.is_some();
         let mut app = Self {
+            attachment_drag_request: None,
+            attachment_drag_ready: None,
+            attachment_drag_sequence: 0,
             dirs,
             settings,
             locale,
@@ -1755,6 +1770,8 @@ impl App {
             selection_anchor: None,
             sweep: None,
             dropping: false,
+            drop_pointer: None,
+            drop_hover: None,
             paste_keys: PasteKeys::default(),
             pending_paste: None,
             picker: None,
@@ -4261,6 +4278,12 @@ impl App {
         }
     }
 
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) fn apply_demo_event(&mut self, event: Event) {
+        self.apply_backend_event(event, true);
+        self.waker.wake();
+    }
+
     fn apply_backend_event(&mut self, event: Event, live: bool) {
         match event {
             Event::StorageStats {
@@ -5465,6 +5488,30 @@ impl App {
                         name,
                         dismiss_dialog: false,
                     });
+                }
+            }
+            Event::PreparedAttachmentDrag { request, result } => {
+                if live
+                    && self
+                        .attachment_drag_request
+                        .as_ref()
+                        .is_some_and(|(account, pending, _)| {
+                            *pending == request && *account == self.account().id
+                        })
+                {
+                    match result {
+                        Ok(path) => self.attachment_drag_ready = Some(path),
+                        Err(error) => {
+                            self.attachment_drag_request = None;
+                            self.attachment_drag_ready = None;
+                            if !self.app_lock.is_locked() {
+                                self.toast_error(crate::file_drag::failure_message(
+                                    self.locale,
+                                    &crate::file_drag::Failure::Native(error),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             Event::Info(message) => self.toast(message),
@@ -8172,7 +8219,68 @@ impl App {
         self.record_location();
     }
 
-    /// Applies one model action after drawing the views, respecting the app lock and account state.
+    fn attachment_is_visible(&self, path: &std::path::Path) -> bool {
+        self.conversations
+            .values()
+            .flat_map(|conversation| &conversation.messages)
+            .chain(self.starred.iter().map(|entry| &entry.message))
+            .filter(|message| {
+                self.chat(&message.chat)
+                    .is_some_and(|chat| !chat.locked || self.locked_folder_open())
+            })
+            .any(|message| {
+                message
+                    .content
+                    .media()
+                    .and_then(|media| media.path.as_deref())
+                    == Some(path)
+                    || match &message.content {
+                        Content::Image {
+                            motion: Some(motion),
+                            ..
+                        } => motion.path.as_deref() == Some(path),
+                        Content::Interactive {
+                            card: Some(card), ..
+                        } => card.carousel.iter().any(|card| {
+                            card.image.as_ref().and_then(|image| image.path.as_deref())
+                                == Some(path)
+                        }),
+                        _ => false,
+                    }
+            })
+    }
+
+    /// The shell supplies the native window after this frame's actions are applied.
+    pub fn take_attachment_drag(&mut self, primary_down: bool) -> Option<PathBuf> {
+        if !primary_down {
+            self.attachment_drag_request = None;
+            self.attachment_drag_ready = None;
+            return None;
+        }
+        let path = self.attachment_drag_ready.take()?;
+        let (account, _, source) = self.attachment_drag_request.take()?;
+        (!self.app_lock.is_locked()
+            && self.account().id == account
+            && self.selection.is_none()
+            && self.attachment_is_visible(&source))
+        .then_some(path)
+    }
+
+    pub fn finish_attachment_drag(
+        &mut self,
+        ctx: &egui::Context,
+        result: Result<(), crate::file_drag::Failure>,
+    ) {
+        match result {
+            Ok(()) => {
+                ctx.stop_dragging();
+                ctx.input_mut(|input| input.pointer = Default::default());
+            }
+            Err(error) => self.toast_error(crate::file_drag::failure_message(self.locale, &error)),
+        }
+        ctx.request_repaint();
+    }
+
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         self.all_unread_stale = true;
         if self.app_lock.is_locked() && !allowed_while_locked(&action) {
@@ -9006,6 +9114,17 @@ impl App {
                 let path = item.path.clone();
                 if let Some(preview) = &mut self.image_preview {
                     preview.show_album_item(path, item.id.clone(), item.card);
+                }
+            }
+            Action::DragAttachment(path) => {
+                if self.selection.is_none() && self.attachment_is_visible(&path) {
+                    self.attachment_drag_sequence = self.attachment_drag_sequence.wrapping_add(1);
+                    let request = self.attachment_drag_sequence;
+                    self.attachment_drag_request =
+                        Some((self.account().id.clone(), request, path.clone()));
+                    self.attachment_drag_ready = None;
+                    self.backend
+                        .send(Command::PrepareAttachmentDrag { request, path });
                 }
             }
             Action::OpenFile(path) => self.open_in_another_app(path, |path| {
@@ -13087,6 +13206,34 @@ impl App {
         });
     }
 
+    /// Whether files dragged over the window are over `rect`, a chat's row in
+    /// the list; resting there for [`SPRING_LOAD`] opens the chat, so the
+    /// files can be dropped into it.
+    pub fn spring_load(&mut self, chat: &ChatId, rect: egui::Rect, now: f64) -> bool {
+        if !self
+            .drop_pointer
+            .is_some_and(|pointer| rect.contains(pointer))
+        {
+            if self
+                .drop_hover
+                .as_ref()
+                .is_some_and(|(over, _)| over == chat)
+            {
+                self.drop_hover = None;
+            }
+            return false;
+        }
+        match &self.drop_hover {
+            Some((over, since)) if over == chat => {
+                if now - since >= SPRING_LOAD && self.open_chat.as_ref() != Some(chat) {
+                    self.actions.push(Action::OpenChat(chat.clone()));
+                }
+            }
+            _ => self.drop_hover = Some((chat.clone(), now)),
+        }
+        true
+    }
+
     /// Handles dropped files and pasted images for the open chat.
     fn take_drops_and_pastes(&mut self, ctx: &egui::Context) {
         let (dropped, hovering) = ctx.input(|input| {
@@ -13100,6 +13247,12 @@ impl App {
             (dropped, hovering)
         });
         self.dropping = hovering && self.open_chat.is_some();
+        if hovering {
+            // Nothing else wakes the window while files rest over it.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            self.drop_hover = None;
+        }
         let frame = ctx.cumulative_frame_nr();
         let drop_id = egui::Id::unique("dropped-files-input-frame");
         let already_staged = ctx.data(|data| data.get_temp::<u64>(drop_id) == Some(frame));
@@ -14668,6 +14821,113 @@ mod tests {
                     .has_redo(&(state.cursor.char_range().unwrap(), app.composer.clone()))
             );
         }
+    }
+
+    #[test]
+    fn files_resting_over_a_chat_open_it_for_the_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = two_accounts(directory.path());
+        let row = egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(300.0, 60.0));
+        let chat: ChatId = "rest@s.whatsapp.net".into();
+        let other: ChatId = "other@s.whatsapp.net".into();
+        let opens = |app: &App| {
+            app.actions
+                .iter()
+                .filter(|action| matches!(action, Action::OpenChat(id) if *id == chat))
+                .count()
+        };
+        assert!(!app.spring_load(&chat, row, 0.0), "no files dragged");
+        app.drop_pointer = Some(egui::pos2(50.0, 130.0));
+        assert!(app.spring_load(&chat, row, 1.0));
+        assert!(app.spring_load(&chat, row, 1.0 + SPRING_LOAD / 2.0));
+        assert_eq!(opens(&app), 0, "not yet");
+        app.spring_load(&chat, row, 1.0 + SPRING_LOAD);
+        assert_eq!(opens(&app), 1);
+        // Passing over another row starts the wait again.
+        app.actions.clear();
+        app.drop_pointer = Some(egui::pos2(50.0, 10.0));
+        assert!(!app.spring_load(&chat, row, 2.0));
+        let above = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 60.0));
+        assert!(app.spring_load(&other, above, 2.0));
+        app.drop_pointer = Some(egui::pos2(50.0, 130.0));
+        app.spring_load(&chat, row, 2.1);
+        app.spring_load(&chat, row, 2.1 + SPRING_LOAD / 2.0);
+        assert_eq!(opens(&app), 0);
+        // An open chat is not opened again.
+        app.open_chat = Some(chat.clone());
+        app.spring_load(&chat, row, 2.1 + SPRING_LOAD);
+        assert_eq!(opens(&app), 0);
+    }
+
+    #[test]
+    fn attachment_drags_recheck_the_account_and_privacy_before_the_native_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = two_accounts(directory.path());
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let chat = "fixture@s.whatsapp.net";
+        let path = PathBuf::from("fixture.ogg");
+        app.chats.push(Chat::new(chat.into(), "Fixture".into()));
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .merge(vec![voice(chat, "saved", 1, Some("fixture.ogg"))], false);
+        app.apply(Action::DragAttachment(PathBuf::from("unknown.ogg")), &ctx);
+        assert!(commands.try_recv().is_err());
+        assert!(app.take_attachment_drag(true).is_none());
+        let mut prepare = |app: &mut App| {
+            app.apply(Action::DragAttachment(path.clone()), &ctx);
+            let Command::PrepareAttachmentDrag {
+                request,
+                path: source,
+            } = commands.try_recv().unwrap()
+            else {
+                panic!("expected an asynchronous file lookup");
+            };
+            assert_eq!(source, path);
+            assert!(
+                app.take_attachment_drag(true).is_none(),
+                "wait for the worker"
+            );
+            app.apply_backend_event(
+                Event::PreparedAttachmentDrag {
+                    request: request.wrapping_sub(1),
+                    result: Ok(path.clone()),
+                },
+                true,
+            );
+            assert!(
+                app.take_attachment_drag(true).is_none(),
+                "ignore stale callbacks"
+            );
+            app.apply_backend_event(
+                Event::PreparedAttachmentDrag {
+                    request,
+                    result: Ok(path.clone()),
+                },
+                true,
+            );
+        };
+        prepare(&mut app);
+        assert_eq!(app.take_attachment_drag(true), Some(path.clone()));
+        assert!(app.take_attachment_drag(true).is_none());
+        prepare(&mut app);
+        assert!(
+            app.take_attachment_drag(false).is_none(),
+            "released before preparation finished"
+        );
+        prepare(&mut app);
+        app.chats[0].locked = true;
+        assert!(app.take_attachment_drag(true).is_none());
+        app.chats[0].locked = false;
+        prepare(&mut app);
+        app.app_lock.lock();
+        assert!(app.take_attachment_drag(true).is_none());
+        app.app_lock.release();
+        prepare(&mut app);
+        app.active = 1;
+        assert!(app.take_attachment_drag(true).is_none());
     }
 
     /// While recording, the light, the timer and the waveform ask for a
