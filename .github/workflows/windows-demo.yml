@@ -37,19 +37,6 @@ jobs:
         with:
           name: zapfast-windows-gesture-demo
           path: dist
-      - name: Open the demo once
-        continue-on-error: true
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          dist/zapfast.exe --demo --demo-page photos --demo-shot shot.png --demo-shot-delay 8000
-          test -s shot.png
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: demo-screenshot
-          path: shot.png
-          if-no-files-found: ignore
 
   check:
     runs-on: windows-latest

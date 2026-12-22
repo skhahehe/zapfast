@@ -31,9 +31,21 @@ impl Drop for Ole {
     }
 }
 
+/// The path as the Shell parses it: `canonicalize` returns `\\?\` paths, which
+/// `SHCreateItemFromParsingName` rejects with E_INVALIDARG.
+fn shell_name(path: &Path) -> HSTRING {
+    let Some(text) = path.to_str() else {
+        return HSTRING::from(path.as_os_str());
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return HSTRING::from(format!(r"\\{share}"));
+    }
+    HSTRING::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+}
+
 /// Creates a Shell file-drop data object without reading attachment contents.
 fn data_object(path: &Path) -> Result<IDataObject> {
-    let name = HSTRING::from(path.as_os_str());
+    let name = shell_name(path);
     // SAFETY: The string lives through the call. The returned COM objects
     // own their references. BHID_DataObject supplies the Shell file formats,
     // including CF_HDROP, without reading the attachment contents here.
@@ -63,6 +75,17 @@ mod tests {
     use windows::Win32::System::Ole::CF_HDROP;
 
     #[test]
+    fn the_shell_gets_plain_paths() {
+        for (path, name) in [
+            (r"\\?\C:\cache\photo.jpg", r"C:\cache\photo.jpg"),
+            (r"\\?\UNC\server\share\a.jpg", r"\\server\share\a.jpg"),
+            (r"C:\cache\photo.jpg", r"C:\cache\photo.jpg"),
+        ] {
+            assert_eq!(shell_name(Path::new(path)).to_string_lossy(), name);
+        }
+    }
+
+    #[test]
     fn a_unicode_file_provides_the_native_file_drop_format() {
         let file = tempfile::Builder::new()
             .prefix("zapfast-drag-写真-")
@@ -70,7 +93,8 @@ mod tests {
             .tempfile()
             .unwrap();
         let _ole = Ole::initialize().unwrap();
-        let data = data_object(file.path()).unwrap();
+        // The worker hands over canonicalized paths.
+        let data = data_object(&file.path().canonicalize().unwrap()).unwrap();
         let format = FORMATETC {
             cfFormat: CF_HDROP.0,
             dwAspect: DVASPECT_CONTENT.0,
