@@ -1,0 +1,33 @@
+name: Mac checks (test branch)
+
+on:
+  push:
+    branches: ['test/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: mac ${{ matrix.name }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tests
+            run: |
+              cargo test --locked --all-targets
+              cargo test --locked --all-targets --all-features
+          - name: lint
+            run: |
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo clippy --locked --all-targets --all-features -- -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - run: ${{ matrix.run }}
