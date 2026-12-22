@@ -468,6 +468,29 @@ fn sections(app: &App) -> Vec<Section> {
         keyed(translated(locale, "When off, Ctrl+Enter sends.")),
         |settings| &mut settings.enter_sends,
     );
+    chats.row(
+        translated(locale, "Hold to select text"),
+        translated(
+            locale,
+            "How long to press a message before dragging selects its text. A quicker drag toward the middle replies.",
+        ),
+        move |ui, app| {
+            let selected = app.settings.select_hold;
+            let seconds = |hold: f32| format!("{hold:.1} s");
+            let response = egui::ComboBox::from_id_salt("select_hold")
+                .selected_text(seconds(selected))
+                .width(200.0_f32.min(ui.available_width()))
+                .show_ui(ui, |ui| {
+                    for hold in [0.2, 0.3, 0.4, 0.6, 0.8, 1.0] {
+                        if theme_option(ui, &palette, &seconds(hold), hold == selected) {
+                            app.settings.select_hold = hold;
+                            app.actions.push(Action::SettingsChanged);
+                        }
+                    }
+                });
+            theme::reveal_focus(&response.response);
+        },
+    );
     chats.account_toggle(
         translated(locale, "Download files automatically"),
         translated(

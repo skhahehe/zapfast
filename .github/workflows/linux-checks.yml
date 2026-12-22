@@ -1,0 +1,44 @@
+name: Linux checks (test branch)
+
+on:
+  push:
+    branches: ['test/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lint
+            run: |
+              python3 .github/scripts/check-dependency-sources.py
+              python3 .github/scripts/check-review-evidence.py
+              cargo fmt --all --check
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo clippy --locked --all-targets --all-features -- -D warnings
+          - name: tests
+            run: |
+              cargo test --locked --all-targets
+              cargo test --locked --all-targets --all-features
+          - name: docs and advisories
+            run: |
+              RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
+              cargo install cargo-audit --version 0.22.2 --locked --no-default-features
+              cargo audit
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake perl
+      - run: ${{ matrix.run }}

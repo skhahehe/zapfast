@@ -122,6 +122,12 @@ private-reply recovery, including refusals arriving after deletion.
 Double-click beside a message, or on its edge, to reply to it. A double-click
 on its text still selects the word.
 
+Swipe a message toward the middle of the chat with two fingers on a trackpad
+to reply to it: right on theirs, left on yours. Let go once the reply arrow
+fills in; pulling back first cancels. With a mouse, press the message and drag
+it the same way straight away. Pressing and holding before you drag selects
+its text instead.
+
 Deleting a message asks which copies to remove. **Delete for everyone**
 revokes it through WhatsApp. In **0.19.0**, **Delete for me** removes only this
 computer's copy, and individual deletions do not sync to or from your phone.
