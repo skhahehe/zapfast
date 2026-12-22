@@ -1,11 +1,14 @@
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::{
     BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop,
 };
-use windows::core::{HSTRING, Result};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows::core::{Error, HSTRING, Result};
 
 struct Ole;
 
@@ -55,8 +58,56 @@ fn data_object(path: &Path) -> Result<IDataObject> {
     }
 }
 
+thread_local! {
+    /// The file being dragged from the UI thread, from the request to the drop.
+    static DRAG: RefCell<Option<(PathBuf, egui::Context)>> = const { RefCell::new(None) };
+}
+
+/// Starts a drag once the current frame is over. The Shell runs its own message
+/// loop until the drop, and winit draws nothing in it when it was entered from
+/// inside a frame: no chat could open under the files.
+pub(super) fn start(path: PathBuf, ctx: egui::Context) -> Result<()> {
+    DRAG.set(Some((path, ctx)));
+    // SAFETY: A thread timer, whose callback the UI thread's message loop runs.
+    if unsafe { SetTimer(None, 0, 0, Some(run)) } == 0 {
+        DRAG.take();
+        return Err(Error::from_thread());
+    }
+    Ok(())
+}
+
+/// Runs the drag, asking for frames meanwhile: eframe's own delayed repaints
+/// wait for winit's loop, which is stopped until the drop.
+unsafe extern "system" fn run(_: HWND, _: u32, timer: usize, _: u32) {
+    // SAFETY: Both timers belong to this thread and end here.
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    let Some((path, ctx)) = DRAG.with_borrow(Clone::clone) else {
+        return;
+    };
+    // SAFETY: As above.
+    let frames = unsafe { SetTimer(None, 0, 33, Some(frame)) };
+    let result = drag(&path);
+    // SAFETY: As above.
+    unsafe {
+        let _ = KillTimer(None, frames);
+    }
+    DRAG.take();
+    if let Err(error) = result {
+        super::report_failure(&ctx, error);
+    }
+    ctx.request_repaint();
+}
+
+unsafe extern "system" fn frame(_: HWND, _: u32, _: usize, _: u32) {
+    if let Some((_, ctx)) = DRAG.with_borrow(Clone::clone) {
+        ctx.request_repaint();
+    }
+}
+
 /// Runs the Windows Shell drag operation with copy as its only allowed effect.
-pub(super) fn start(path: &Path) -> Result<()> {
+fn drag(path: &Path) -> Result<()> {
     let _ole = Ole::initialize()?;
     let data = data_object(path)?;
     // SAFETY: Run on the UI thread during a primary-button drag. The Shell
