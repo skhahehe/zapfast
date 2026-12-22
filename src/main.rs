@@ -834,6 +834,21 @@ impl eframe::App for Shell {
     }
 }
 
+/// Where the pointer is over the window's content, in egui points. winit
+/// reports no pointer moves while files are dragged over a window on Windows.
+#[cfg(windows)]
+fn windows_drop_pointer(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: GetCursorPos only writes the POINT it is given.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
+    let inner = ctx.input(|input| input.viewport().inner_rect)?;
+    let ppp = ctx.pixels_per_point();
+    Some(egui::pos2(
+        point.x as f32 / ppp - inner.min.x,
+        point.y as f32 / ppp - inner.min.y,
+    ))
+}
+
 impl Shell {
     fn window_logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if !std::mem::replace(&mut self.window_recovery_checked, true) {
@@ -845,9 +860,39 @@ impl Shell {
             tour.drive(app, ctx);
         }
         app.background_frame(ctx);
+        let hovering = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            app.drop_pointer = hovering
+                .then(|| zapfast::macos::pointer_in_window(frame, ctx))
+                .flatten();
+        }
+        // winit moves the cursor with a file drag on Wayland and X11.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            app.drop_pointer = hovering
+                .then(|| ctx.input(|input| input.pointer.hover_pos()))
+                .flatten();
+        }
+        #[cfg(windows)]
+        {
+            app.drop_pointer = hovering.then(|| windows_drop_pointer(ctx)).flatten();
+        }
         app.window_logic(ctx);
         #[cfg(all(unix, not(target_os = "macos")))]
         self.links.drive(ctx, frame);
+        if let Some(error) = zapfast::file_drag::take_failure(ctx) {
+            app.finish_attachment_drag(ctx, Err(error));
+        }
+        if let Some(path) =
+            app.take_attachment_drag(ctx.input(|input| input.pointer.primary_down()))
+        {
+            let result = frame
+                .winit_window()
+                .ok_or(zapfast::file_drag::Failure::Unsupported)
+                .and_then(|window| zapfast::file_drag::start(window, &path, ctx));
+            app.finish_attachment_drag(ctx, result);
+        }
         #[cfg(target_os = "windows")]
         if let (Some(window), Some(count)) = (frame.winit_window(), app.taskbar_badge_count())
             && let Some(at) = self.taskbar.show(
