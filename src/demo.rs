@@ -23575,6 +23575,69 @@ mod tests {
         assert!("A forgiving selection target".contains(copied.trim()));
     }
 
+    /// A mouse press dragged sideways toward the middle straight away
+    /// replies; pressing and holding first selects the text instead.
+    #[test]
+    fn a_quick_mouse_drag_replies_and_a_held_one_selects() {
+        for (hold, replies) in [(0.0, true), (0.6, false)] {
+            let mut app = app();
+            let chat = sample_ids()[0].to_owned();
+            app.conversations.get_mut(&chat).unwrap().messages = vec![message(
+                &chat,
+                "drag-target",
+                false,
+                1_700_000_000,
+                Content::text("Drag this message sideways to reply to it"),
+            )];
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            render(&mut app, &ctx);
+            render(&mut app, &ctx);
+            let id = crate::ui::conversation::bubble_id(&chat, "drag-target");
+            let body = ctx
+                .data(|data| data.get_temp::<egui::Rect>(id.with("body")))
+                .expect("the message body is on screen");
+            let from = body.left_center() + egui::vec2(4.0, 0.0);
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 780.0));
+            let mut time = 10.0;
+            let mut steps = vec![(
+                0.0,
+                vec![egui::Event::PointerMoved(from), press(from, true)],
+            )];
+            for step in 1..=12 {
+                let at = from + egui::vec2(step as f32 * 10.0, 0.0);
+                let wait = if step == 1 { hold } else { 0.016 };
+                steps.push((wait, vec![egui::Event::PointerMoved(at)]));
+            }
+            let to = from + egui::vec2(120.0, 0.0);
+            steps.push((0.016, vec![press(to, false)]));
+            steps.push((0.016, vec![]));
+            for (wait, events) in steps {
+                time += wait;
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.background_frame(&ctx);
+                    app.frame_ui(ui);
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(app.reply_to.is_some(), replies, "held {hold}s");
+            assert_eq!(text_selected(&ctx), !replies, "held {hold}s");
+        }
+    }
+
     /// Link navigation uses the painted text bounds, while padding remains
     /// available for selection and reply without opening a browser.
     #[test]
