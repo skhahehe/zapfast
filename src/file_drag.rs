@@ -48,9 +48,7 @@ pub fn start(
     #[cfg(windows)]
     {
         let _ = window;
-        windows::start(&path).map_err(|error| Failure::Native(error.to_string()))?;
-        ctx.request_repaint();
-        Ok(())
+        windows::start(path, ctx.clone()).map_err(|error| Failure::Native(error.to_string()))
     }
     #[cfg(target_os = "macos")]
     {
@@ -136,7 +134,7 @@ pub fn take_failure(ctx: &egui::Context) -> Option<Failure> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn report_failure(ctx: &egui::Context, error: impl ToString) {
     ctx.data_mut(|data| {
         data.insert_temp(
