@@ -1,0 +1,70 @@
+name: Linux checks (test branch)
+
+on:
+  push:
+    branches: ['test/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux our winit lint
+            os: ubuntu-latest
+            run: |
+              sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake perl
+              git clone -q https://github.com/crmne/winit ../winit
+              git -C ../winit checkout -q 87de1de06e4561e7a77a1f05ab337fbaac4adbb9
+              git -C ../winit apply "$PWD/.github/winit-both.patch"
+              sed -i 's|^winit = { git = .*|winit = { path = "../winit" }|' Cargo.toml
+              cargo update --workspace
+              git diff --stat
+              cargo clippy --no-deps --all-targets -- -D warnings
+              cargo clippy --no-deps --all-targets --all-features -- -D warnings
+          - name: linux published winit lint
+            os: ubuntu-latest
+            run: |
+              sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake perl
+              cargo clippy --locked --no-deps --all-targets -- -D warnings
+              cargo clippy --locked --no-deps --all-targets --all-features -- -D warnings
+          - name: linux our winit tests
+            os: ubuntu-latest
+            run: |
+              sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake perl
+              git clone -q https://github.com/crmne/winit ../winit
+              git -C ../winit checkout -q 87de1de06e4561e7a77a1f05ab337fbaac4adbb9
+              git -C ../winit apply "$PWD/.github/winit-both.patch"
+              sed -i 's|^winit = { git = .*|winit = { path = "../winit" }|' Cargo.toml
+              cargo update --workspace
+              git diff --stat
+              cargo test --all-targets
+              cargo test --all-targets --all-features
+          - name: linux published winit tests
+            os: ubuntu-latest
+            run: |
+              sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake perl
+              cargo test --locked --all-targets
+              cargo test --locked --all-targets --all-features
+          - name: policy and docs
+            os: ubuntu-latest
+            run: |
+              python3 .github/scripts/check-dependency-sources.py
+              python3 .github/scripts/check-review-evidence.py
+              cargo fmt --all --check
+              sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake perl
+              RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
+    steps:
+      - uses: actions/checkout@v7
+      - shell: bash
+        run: ${{ matrix.run }}
