@@ -5782,8 +5782,9 @@ fn reply_on_double_click(response: &egui::Response, message: &Message, actions: 
 /// How far a trackpad swipe over a row must be when the fingers lift for it
 /// to reply, in points.
 const SWIPE_REPLY_DISTANCE: f32 = 90.0;
-/// A pause this long between scroll events ends a swipe that sent no phases.
-const SWIPE_REPLY_GAP: f64 = 0.3;
+/// A pause this long between scroll events ends a swipe that sent no phases,
+/// as on Windows and X11. The bubble waits this long after the fingers lift.
+const SWIPE_REPLY_GAP: f64 = 0.12;
 /// macOS reports the coasting after a flick as a new touch, this soon after the lift.
 const SWIPE_COAST_GAP: f64 = 0.1;
 
@@ -6179,8 +6180,8 @@ mod swipe_reply_tests {
         for at in [0.0, 0.05] {
             assert!(!advance_swipe(&mut swipe, vec2(50.0, 0.0), Move, at, 1.0));
         }
-        assert!(swipe.active(0.2));
-        assert!(!swipe.active(0.5), "the pause is the lift");
+        assert!(swipe.active(0.15));
+        assert!(!swipe.active(0.2), "the pause is the lift");
         assert!(swipe.end(1.0));
         assert!(!swipe.end(1.0), "once");
     }
