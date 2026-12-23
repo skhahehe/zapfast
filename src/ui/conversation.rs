@@ -2371,6 +2371,26 @@ pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
     egui::Id::unique(("message-scroll-metrics", chat))
 }
 
+/// Set by a message a finger is holding, for the list to take the drag.
+fn touch_held_id() -> egui::Id {
+    egui::Id::unique("messages-touch-held")
+}
+
+/// Whether a finger is on the screen, when dragging over messages scrolls them
+/// instead of selecting. Text, rows and the space beside bubbles take drags for
+/// the mouse, so the one a finger holds leaves its drag to the list; its taps
+/// stay its own.
+fn touch_scrolls(ui: &egui::Ui, response: &egui::Response) -> bool {
+    if !ui.input(|input| input.any_touches()) {
+        return false;
+    }
+    if response.is_pointer_button_down_on() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(touch_held_id(), true));
+    }
+    true
+}
+
 /// `points` rounded down to whole points, for an editor's [`Margin`].
 fn whole_points(points: f32) -> i8 {
     points.floor().clamp(0.0, f32::from(i8::MAX)) as i8
@@ -3622,6 +3642,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             // text, scrolls; a click near an edge does not.
             let held_inside = ui.input(|input| {
                 input.pointer.primary_down()
+                    && !input.any_touches()
                     && input.pointer.is_decidedly_dragging()
                     && input.pointer.press_origin().is_some_and(|origin| {
                         viewport.contains(origin) && origin.x < viewport.right() - 16.0
@@ -4149,7 +4170,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                                             );
                                         });
                                     }
-                                    if pick.drag_started() {
+                                    if !touch_scrolls(ui, &pick) && pick.drag_started() {
                                         actions.push(Action::SweepMessages {
                                             anchor: message.id.clone(),
                                             to: message.id.clone(),
@@ -4533,13 +4554,24 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         );
     });
     // Keep the view at the end while initial content expands, until the user
-    // scrolls with the wheel, trackpad, or scrollbar.
+    // scrolls with the wheel, trackpad, scrollbar, or a finger.
     let bar = Rect::from_min_max(
         pos2(output.inner_rect.right() - 16.0, output.inner_rect.top()),
         output.inner_rect.right_bottom(),
     );
+    let drag_id = output.id.with("area");
+    if ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(touch_held_id()))
+        .is_some()
+    {
+        ui.ctx().set_dragged_id(drag_id);
+    }
+    let finger_scrolled = ui.ctx().is_being_dragged(drag_id)
+        && ui.input(|input| input.any_touches() && input.pointer.is_decidedly_dragging());
     let reader_scrolled = ui.input(|input| {
-        input.smooth_scroll_delta.y != 0.0
+        finger_scrolled
+            || input.smooth_scroll_delta.y != 0.0
             || input
                 .raw
                 .events
@@ -5309,7 +5341,7 @@ fn bubble(
         if strip.clicked() {
             actions.push(Action::FocusComposer);
         }
-        if strip.drag_started() {
+        if !touch_scrolls(ui, &strip) && strip.drag_started() {
             actions.push(Action::SweepMessages {
                 anchor: message.id.clone(),
                 to: message.id.clone(),
@@ -6298,8 +6330,12 @@ fn bubble_frame(
     let viewport = ui.clip_rect();
     let shown =
         Rect::from_x_y_ranges(viewport.x_range(), bubble.rect.y_range()).intersect(viewport);
+    // Holding a finger on a message is a touchscreen's right-click.
+    let long_touched = ui
+        .ctx()
+        .interaction_snapshot(|snapshot| snapshot.long_touched.is_some());
     let right_clicked = ui.input(|input| {
-        input.pointer.secondary_clicked()
+        (input.pointer.secondary_clicked() || long_touched)
             && input
                 .pointer
                 .interact_pos()
@@ -10697,7 +10733,11 @@ fn rich_body(
         rect.min
     };
     if visible || selection_alive {
-        markup::paint_selectable(ui, &laid, &response, origin, palette.text, visible);
+        if touch_scrolls(ui, &response) {
+            markup::paint_unselectable(ui, &laid, &response, origin, palette.text, visible);
+        } else {
+            markup::paint_selectable(ui, &laid, &response, origin, palette.text, visible);
+        }
     }
     let message_number = crate::i18n::gettext(view.locale, "Message");
     let copy_number = crate::i18n::gettext(view.locale, "Copy number");
@@ -11072,8 +11112,17 @@ fn attachment_drag_sense() -> Sense {
 }
 
 /// Queues a native file drag when this attachment's primary-button drag begins.
-fn attachment_drag(response: &egui::Response, path: &Path, actions: &mut Vec<Action>) {
-    if crate::file_drag::SUPPORTED && response.drag_started_by(egui::PointerButton::Primary) {
+/// A finger's drag scrolls the messages instead.
+fn attachment_drag(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    path: &Path,
+    actions: &mut Vec<Action>,
+) {
+    if crate::file_drag::SUPPORTED
+        && !touch_scrolls(ui, response)
+        && response.drag_started_by(egui::PointerButton::Primary)
+    {
         actions.push(Action::DragAttachment(path.to_owned()));
     }
 }
@@ -11100,7 +11149,7 @@ mod attachment_drag_tests {
                         ui.allocate_exact_size(vec2(120.0, 120.0), attachment_drag_sense());
                     rect = area;
                     clicked |= response.clicked();
-                    attachment_drag(&response, path, &mut actions);
+                    attachment_drag(ui, &response, path, &mut actions);
                 },
             );
             output.textures_delta.clear();
@@ -11123,6 +11172,54 @@ mod attachment_drag_tests {
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], Action::DragAttachment(file) if file == path));
     }
+
+    #[test]
+    fn a_finger_leaves_the_drag_to_the_message_list() {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let at = egui::pos2(40.0, 40.0);
+        let to = at + vec2(0.0, 25.0);
+        let touch = |phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let press = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![
+                touch(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                press,
+            ],
+            vec![
+                touch(egui::TouchPhase::Move, to),
+                egui::Event::PointerMoved(to),
+            ],
+        ] {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let (_, response) =
+                    ui.allocate_exact_size(vec2(120.0, 120.0), attachment_drag_sense());
+                attachment_drag(ui, &response, Path::new("fixture.png"), &mut actions);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(actions.is_empty());
+        let held = ctx.data(|data| data.get_temp::<bool>(touch_held_id()));
+        assert_eq!(held, Some(true), "the list takes the drag");
+    }
+
     /// The decode-failure tile exports its file on drag and opens on a click.
     #[test]
     fn an_unavailable_picture_drags_without_opening_and_still_opens_on_click() {
@@ -11240,7 +11337,7 @@ fn unavailable_picture(
     actions: &mut Vec<Action>,
 ) -> Rect {
     let (rect, response) = ui.allocate_exact_size(size, attachment_drag_sense());
-    attachment_drag(&response, path, actions);
+    attachment_drag(ui, &response, path, actions);
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, radius, palette.surface);
         theme::paint_icon(ui, Icon::CircleAlert, rect, 24.0, palette.danger);
@@ -11365,7 +11462,7 @@ fn picture(
                         .sense(attachment_drag_sense()),
                 );
                 let rect = response.rect;
-                attachment_drag(&response, path, actions);
+                attachment_drag(ui, &response, path, actions);
                 if response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -11774,7 +11871,7 @@ fn video(
         },
     );
     if let Some(path) = &media.path {
-        attachment_drag(&response, path, actions);
+        attachment_drag(ui, &response, path, actions);
     }
     #[cfg(any(test, feature = "demo"))]
     ui.ctx().data_mut(|data| {
@@ -12240,7 +12337,7 @@ fn video_note(
         },
     );
     if let Some(path) = &media.path {
-        attachment_drag(&response, path, actions);
+        attachment_drag(ui, &response, path, actions);
     }
     #[cfg(any(test, feature = "demo"))]
     ui.ctx().data_mut(|data| {
@@ -12530,7 +12627,7 @@ fn attachment(
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if let Some(path) = &media.path {
-        attachment_drag(&response, path, actions);
+        attachment_drag(ui, &response, path, actions);
     }
     let response = if cut {
         response.on_hover_text(title)

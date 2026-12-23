@@ -1,14 +1,17 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop,
+    BHID_DataObject, DefSubclassProc, IShellItem, RemoveWindowSubclass,
+    SHCreateItemFromParsingName, SHDoDragDrop, SetWindowSubclass,
 };
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-use windows::core::{Error, HSTRING, Result};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, PostMessageW, RegisterWindowMessageW, SetTimer,
+};
+use windows::core::{Error, HSTRING, Result, w};
 
 struct Ole;
 
@@ -65,28 +68,57 @@ thread_local! {
 
 /// Starts a drag once the current frame is over. The Shell runs its own message
 /// loop until the drop, and winit draws nothing in it when it was entered from
-/// inside a frame: no chat could open under the files.
-pub(super) fn start(path: PathBuf, ctx: egui::Context) -> Result<()> {
+/// inside a frame: no chat could open under the files. A posted message waits
+/// for winit's loop; a timer does not, as eframe runs due ones before painting.
+pub(super) fn start(window: isize, path: PathBuf, ctx: egui::Context) -> Result<()> {
+    let window = HWND(window as *mut _);
     DRAG.set(Some((path, ctx)));
-    // SAFETY: A thread timer, whose callback the UI thread's message loop runs.
-    if unsafe { SetTimer(None, 0, 0, Some(run)) } == 0 {
+    // SAFETY: The live window belongs to this thread, whose message loop runs
+    // the subclass, which removes itself with the message.
+    let posted = unsafe {
+        let message = RegisterWindowMessageW(w!("ZapFastFileDrag"));
+        if message != 0
+            && SetWindowSubclass(window, Some(window_proc), SUBCLASS, message as usize).as_bool()
+        {
+            PostMessageW(Some(window), message, WPARAM(0), LPARAM(0))
+        } else {
+            Err(Error::from_thread())
+        }
+    };
+    if posted.is_err() {
         DRAG.take();
-        return Err(Error::from_thread());
     }
-    Ok(())
+    posted
+}
+
+const SUBCLASS: usize = 0x5a46_4644;
+
+/// Runs the drag when the message `start` posted arrives.
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    drag: usize,
+) -> LRESULT {
+    if message as usize == drag {
+        // SAFETY: Removes this subclass from its own window.
+        let _ = unsafe { RemoveWindowSubclass(window, Some(window_proc), SUBCLASS) };
+        run();
+        return LRESULT(0);
+    }
+    // SAFETY: Passes the message on unchanged.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
 
 /// Runs the drag, asking for frames meanwhile: eframe's own delayed repaints
 /// wait for winit's loop, which is stopped until the drop.
-unsafe extern "system" fn run(_: HWND, _: u32, timer: usize, _: u32) {
-    // SAFETY: Both timers belong to this thread and end here.
-    unsafe {
-        let _ = KillTimer(None, timer);
-    }
+fn run() {
     let Some((path, ctx)) = DRAG.with_borrow(Clone::clone) else {
         return;
     };
-    // SAFETY: As above.
+    // SAFETY: The timer belongs to this thread and ends below.
     let frames = unsafe { SetTimer(None, 0, 33, Some(frame)) };
     let result = drag(&path);
     // SAFETY: As above.
