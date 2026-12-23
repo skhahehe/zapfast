@@ -2371,6 +2371,26 @@ pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
     egui::Id::unique(("message-scroll-metrics", chat))
 }
 
+/// Set by a message a finger is holding, for the list to take the drag.
+fn touch_held_id() -> egui::Id {
+    egui::Id::unique("messages-touch-held")
+}
+
+/// Whether a finger is on the screen, when dragging over messages scrolls them
+/// instead of selecting. Text, rows and the space beside bubbles take drags for
+/// the mouse, so the one a finger holds leaves its drag to the list; its taps
+/// stay its own.
+fn touch_scrolls(ui: &egui::Ui, response: &egui::Response) -> bool {
+    if !ui.input(|input| input.any_touches()) {
+        return false;
+    }
+    if response.is_pointer_button_down_on() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(touch_held_id(), true));
+    }
+    true
+}
+
 /// `points` rounded down to whole points, for an editor's [`Margin`].
 fn whole_points(points: f32) -> i8 {
     points.floor().clamp(0.0, f32::from(i8::MAX)) as i8
@@ -3622,6 +3642,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             // text, scrolls; a click near an edge does not.
             let held_inside = ui.input(|input| {
                 input.pointer.primary_down()
+                    && !input.any_touches()
                     && input.pointer.is_decidedly_dragging()
                     && input.pointer.press_origin().is_some_and(|origin| {
                         viewport.contains(origin) && origin.x < viewport.right() - 16.0
@@ -4149,7 +4170,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                                             );
                                         });
                                     }
-                                    if pick.drag_started() {
+                                    if !touch_scrolls(ui, &pick) && pick.drag_started() {
                                         actions.push(Action::SweepMessages {
                                             anchor: message.id.clone(),
                                             to: message.id.clone(),
@@ -4533,13 +4554,24 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         );
     });
     // Keep the view at the end while initial content expands, until the user
-    // scrolls with the wheel, trackpad, or scrollbar.
+    // scrolls with the wheel, trackpad, scrollbar, or a finger.
     let bar = Rect::from_min_max(
         pos2(output.inner_rect.right() - 16.0, output.inner_rect.top()),
         output.inner_rect.right_bottom(),
     );
+    let drag_id = output.id.with("area");
+    if ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(touch_held_id()))
+        .is_some()
+    {
+        ui.ctx().set_dragged_id(drag_id);
+    }
+    let finger_scrolled = ui.ctx().is_being_dragged(drag_id)
+        && ui.input(|input| input.any_touches() && input.pointer.is_decidedly_dragging());
     let reader_scrolled = ui.input(|input| {
-        input.smooth_scroll_delta.y != 0.0
+        finger_scrolled
+            || input.smooth_scroll_delta.y != 0.0
             || input
                 .raw
                 .events
@@ -5309,7 +5341,7 @@ fn bubble(
         if strip.clicked() {
             actions.push(Action::FocusComposer);
         }
-        if strip.drag_started() {
+        if !touch_scrolls(ui, &strip) && strip.drag_started() {
             actions.push(Action::SweepMessages {
                 anchor: message.id.clone(),
                 to: message.id.clone(),
@@ -5442,12 +5474,20 @@ fn bubble(
     );
     if slide != 0.0 {
         let slide_to = ui.painter().add(egui::Shape::Noop);
+        let clip = ui.clip_rect();
         ui.ctx().graphics_mut(|graphics| {
-            graphics.entry(ui.layer_id()).transform_range(
+            let shapes = graphics.entry(ui.layer_id());
+            shapes.transform_range(
                 slide_from,
                 slide_to,
                 egui::emath::TSTransform::from_translation(vec2(slide, 0.0)),
             );
+            // The clip moved along, and must not reach past the chat.
+            for index in slide_from.0..slide_to.0 {
+                shapes.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                    shape.clip_rect = shape.clip_rect.intersect(clip);
+                });
+            }
         });
     }
     response
@@ -5782,8 +5822,10 @@ fn reply_on_double_click(response: &egui::Response, message: &Message, actions: 
 /// How far a trackpad swipe over a row must be when the fingers lift for it
 /// to reply, in points.
 const SWIPE_REPLY_DISTANCE: f32 = 90.0;
+/// How much further the bubble gives past the reply point, in points.
+const SWIPE_STRETCH: f32 = 24.0;
 /// A pause this long between scroll events ends a swipe that sent no phases,
-/// as on Windows and X11. The bubble waits this long after the fingers lift.
+/// as on X11. The bubble waits this long after the fingers lift.
 const SWIPE_REPLY_GAP: f64 = 0.12;
 /// macOS reports the coasting after a flick as a new touch, this soon after the lift.
 const SWIPE_COAST_GAP: f64 = 0.1;
@@ -5804,6 +5846,8 @@ struct Swipe {
     ended: bool,
     /// The coasting after the lift has begun, so the next touch is the reader's.
     coasted: bool,
+    /// The [`crate::touchpad::Touch`] this follows, where there is one.
+    touch: u32,
     last: f64,
 }
 
@@ -5860,6 +5904,37 @@ fn advance_swipe(
     matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) && swipe.end(toward)
 }
 
+/// Moves `swipe` on by one frame's scroll `events`, returning whether it now
+/// replies. `touch` says when the fingers lift where the events do not.
+fn follow_swipe(
+    swipe: &mut Swipe,
+    touch: Option<crate::touchpad::Touch>,
+    events: impl IntoIterator<Item = (Vec2, egui::TouchPhase)>,
+    now: f64,
+    toward: f32,
+) -> bool {
+    if let Some(touch) = touch.filter(|touch| touch.id != swipe.touch) {
+        *swipe = Swipe {
+            phased: true,
+            touch: touch.id,
+            ..Swipe::default()
+        };
+    }
+    let mut replies = false;
+    for (delta, phase) in events {
+        replies |= advance_swipe(swipe, delta, phase, now, toward);
+    }
+    let lifted = match touch {
+        Some(touch) => !touch.down,
+        // Without phases, the pause after the last event is the lift.
+        None => !swipe.phased && now - swipe.last > SWIPE_REPLY_GAP,
+    };
+    if lifted {
+        replies |= swipe.end(toward);
+    }
+    replies
+}
+
 /// A wheel event's travel in points. X11 touchpads report lines, as egui's
 /// scrolling counts them.
 fn wheel_points(unit: egui::MouseWheelUnit, delta: Vec2, line: f32, page: f32) -> Vec2 {
@@ -5871,13 +5946,14 @@ fn wheel_points(unit: egui::MouseWheelUnit, delta: Vec2, line: f32, page: f32) -
 }
 
 /// How far the bubble follows a swipe of `travel` toward the middle: one to
-/// one up to the reply, then with growing resistance.
+/// one up to the reply, then with growing resistance to a stop.
 fn slide_for(travel: f32) -> f32 {
     let travel = travel.max(0.0);
     if travel <= SWIPE_REPLY_DISTANCE {
         travel
     } else {
-        SWIPE_REPLY_DISTANCE + (travel - SWIPE_REPLY_DISTANCE) * 0.25
+        let past = (travel - SWIPE_REPLY_DISTANCE) * 0.25 / SWIPE_STRETCH;
+        SWIPE_REPLY_DISTANCE + SWIPE_STRETCH * (1.0 - (-past).exp())
     }
 }
 
@@ -5913,29 +5989,23 @@ fn reply_on_swipe(
         let line = ui
             .ctx()
             .options(|options| options.input_options.line_scroll_speed);
-        let mut replies = false;
-        for event in events {
-            if let egui::Event::MouseWheel {
+        let events = events.into_iter().filter_map(|event| match event {
+            egui::Event::MouseWheel {
                 unit, delta, phase, ..
-            } = event
-            {
-                let delta = wheel_points(unit, delta, line, row.height());
-                replies |= advance_swipe(&mut swipe, delta, phase, now, toward);
-            }
-        }
-        // Without phases, the pause after the last event is the lift.
-        if !swipe.phased && !swipe.ended && now - swipe.last > SWIPE_REPLY_GAP {
-            replies |= swipe.end(toward);
-        }
-        if replies {
+            } => Some((wheel_points(unit, delta, line, row.height()), phase)),
+            _ => None,
+        });
+        if follow_swipe(&mut swipe, crate::touchpad::touch(), events, now, toward) {
             actions.push(Action::Reply(message.id.clone()));
         }
         ui.ctx().data_mut(|data| data.insert_temp(id, swipe));
         if swipe.active(now) {
             target = Some(slide_for(swipe.x * toward));
-            // Ends a swipe without phases once its events stop.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(SWIPE_REPLY_GAP));
+            if !swipe.phased {
+                // Ends the swipe once its events stop.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(SWIPE_REPLY_GAP));
+            }
         }
     }
     if !matches!(message.content, Content::Revoked | Content::Call { .. })
@@ -5997,6 +6067,8 @@ const DRAG_REPLY_DECIDE: f32 = 6.0;
 #[derive(Clone, Copy)]
 struct Grab {
     origin: egui::Pos2,
+    /// How far it has moved. A finger's position is gone as it lifts.
+    moved: Vec2,
     at: f64,
     /// Decided once the press moves: whether this drag replies.
     replies: Option<bool>,
@@ -6041,6 +6113,7 @@ fn reply_on_drag(
                 id,
                 Grab {
                     origin,
+                    moved: Vec2::ZERO,
                     at: now,
                     replies: None,
                 },
@@ -6048,7 +6121,10 @@ fn reply_on_drag(
         });
     }
     let mut grab = ctx.data(|data| data.get_temp::<Grab>(id))?;
-    let moved = pos.unwrap_or(grab.origin) - grab.origin;
+    if let Some(pos) = pos {
+        grab.moved = pos - grab.origin;
+    }
+    let moved = grab.moved;
     let band = (bubble.height() / 2.0).max(24.0);
     if grab.replies.is_none() {
         grab.replies = grab_replies(moved, now - grab.at, band, toward);
@@ -6196,6 +6272,35 @@ mod swipe_reply_tests {
         assert!(advance_swipe(&mut swipe, Vec2::ZERO, End, 2.01, 1.0));
     }
 
+    /// Windows sends no phases, and coasts on after the fingers lift.
+    #[test]
+    fn a_touchpad_swipe_lasts_until_its_fingers_lift() {
+        use crate::touchpad::Touch;
+        let mut swipe = Swipe::default();
+        let mut frame = |id, down, x: f32, now| {
+            let events = (x != 0.0).then_some((vec2(x, 0.0), Move));
+            let touch = Some(Touch { id, down });
+            let replies = follow_swipe(&mut swipe, touch, events, now, 1.0);
+            (replies, swipe.active(now), swipe.x)
+        };
+        assert_eq!(frame(1, true, 60.0, 0.0), (false, true, 60.0));
+        assert_eq!(frame(1, true, 0.0, 3.0), (false, true, 60.0), "resting");
+        assert_eq!(frame(1, true, 40.0, 3.1), (false, true, 100.0));
+        assert_eq!(frame(1, false, 0.0, 3.2), (true, false, 100.0), "the lift");
+        assert_eq!(
+            frame(1, false, 300.0, 3.21),
+            (false, false, 100.0),
+            "coasting"
+        );
+        assert_eq!(
+            frame(2, true, 20.0, 3.25),
+            (false, true, 20.0),
+            "a new touch"
+        );
+        assert_eq!(frame(2, false, 0.0, 3.3), (false, false, 20.0), "too short");
+        assert!(frame(3, false, 95.0, 3.4).0, "a flick within one frame");
+    }
+
     #[test]
     fn a_quick_press_dragged_toward_the_middle_replies() {
         assert_eq!(
@@ -6259,10 +6364,9 @@ mod swipe_reply_tests {
     fn the_bubble_follows_the_fingers_then_resists() {
         assert_eq!(slide_for(-20.0), 0.0);
         assert_eq!(slide_for(45.0), 45.0);
-        assert_eq!(
-            slide_for(SWIPE_REPLY_DISTANCE + 40.0),
-            SWIPE_REPLY_DISTANCE + 10.0
-        );
+        let past = slide_for(SWIPE_REPLY_DISTANCE + 40.0) - SWIPE_REPLY_DISTANCE;
+        assert!((5.0..10.0).contains(&past), "{past}");
+        assert!(slide_for(5000.0) <= SWIPE_REPLY_DISTANCE + SWIPE_STRETCH);
     }
 }
 
@@ -6803,8 +6907,12 @@ fn bubble_frame(
     let viewport = ui.clip_rect();
     let shown =
         Rect::from_x_y_ranges(viewport.x_range(), bubble.rect.y_range()).intersect(viewport);
+    // Holding a finger on a message is a touchscreen's right-click.
+    let long_touched = ui
+        .ctx()
+        .interaction_snapshot(|snapshot| snapshot.long_touched.is_some());
     let right_clicked = ui.input(|input| {
-        input.pointer.secondary_clicked()
+        (input.pointer.secondary_clicked() || long_touched)
             && input
                 .pointer
                 .interact_pos()
@@ -11202,7 +11310,11 @@ fn rich_body(
         rect.min
     };
     if visible || selection_alive {
-        markup::paint_selectable(ui, &laid, &response, origin, palette.text, visible);
+        if touch_scrolls(ui, &response) {
+            markup::paint_unselectable(ui, &laid, &response, origin, palette.text, visible);
+        } else {
+            markup::paint_selectable(ui, &laid, &response, origin, palette.text, visible);
+        }
     }
     let message_number = crate::i18n::gettext(view.locale, "Message");
     let copy_number = crate::i18n::gettext(view.locale, "Copy number");
