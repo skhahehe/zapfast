@@ -47,8 +47,16 @@ pub fn start(
     let path = path.to_owned();
     #[cfg(windows)]
     {
-        let _ = window;
-        windows::start(path, ctx.clone()).map_err(|error| Failure::Native(error.to_string()))
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = window
+            .window_handle()
+            .map_err(|error| Failure::Native(error.to_string()))?
+            .as_raw();
+        let RawWindowHandle::Win32(handle) = handle else {
+            return Err(Failure::Unsupported);
+        };
+        windows::start(handle.hwnd.get(), path, ctx.clone())
+            .map_err(|error| Failure::Native(error.to_string()))
     }
     #[cfg(target_os = "macos")]
     {

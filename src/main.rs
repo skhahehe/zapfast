@@ -854,6 +854,8 @@ impl Shell {
         if !std::mem::replace(&mut self.window_recovery_checked, true) {
             fastframe_shell::window::recover_offscreen(ctx, frame);
         }
+        #[cfg(windows)]
+        zapfast::touchpad::watch(frame, ctx);
         let app = &mut *self.app;
         #[cfg(feature = "demo")]
         if let Some(tour) = self.tour.as_mut() {

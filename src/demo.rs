@@ -23644,6 +23644,72 @@ mod tests {
         }
     }
 
+    /// However far a swipe goes, the bubble stops just past the reply point
+    /// and stays inside the chat.
+    #[test]
+    fn a_long_swipe_keeps_the_bubble_in_the_chat() {
+        let mut app = app();
+        let chat = sample_ids()[0].to_owned();
+        app.conversations.get_mut(&chat).unwrap().messages = vec![message(
+            &chat,
+            "swipe-target",
+            true,
+            1_700_000_000,
+            Content::text("Swipe me"),
+        )];
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        render(&mut app, &ctx);
+        let id = crate::ui::conversation::bubble_id(&chat, "swipe-target");
+        let body = ctx
+            .data(|data| data.get_temp::<egui::Rect>(id.with("body")))
+            .expect("the message body is on screen");
+        let at = body.center();
+        let wheel = |x: f32, phase| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(x, 0.0),
+            modifiers: egui::Modifiers::NONE,
+            phase,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 780.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                app.background_frame(&ctx);
+                app.frame_ui(ui);
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let text = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains("Swipe me") => {
+                        Some((text.pos.x, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("the message is painted")
+        };
+        let still = frame(vec![egui::Event::PointerMoved(at)]);
+        let (from, clip) = text(&still);
+        frame(vec![wheel(0.0, egui::TouchPhase::Start)]);
+        let swiped = frame(vec![wheel(-3000.0, egui::TouchPhase::Move)]);
+        let (to, slid) = text(&swiped);
+        assert!((90.0..=115.0).contains(&(from - to)), "{from} to {to}");
+        assert!(clip.contains_rect(slid), "{slid:?} leaves {clip:?}");
+    }
+
     /// Link navigation uses the painted text bounds, while padding remains
     /// available for selection and reply without opening a browser.
     #[test]

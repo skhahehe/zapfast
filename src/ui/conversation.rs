@@ -5453,12 +5453,20 @@ fn bubble(
     );
     if slide != 0.0 {
         let slide_to = ui.painter().add(egui::Shape::Noop);
+        let clip = ui.clip_rect();
         ui.ctx().graphics_mut(|graphics| {
-            graphics.entry(ui.layer_id()).transform_range(
+            let shapes = graphics.entry(ui.layer_id());
+            shapes.transform_range(
                 slide_from,
                 slide_to,
                 egui::emath::TSTransform::from_translation(vec2(slide, 0.0)),
             );
+            // The clip moved along, and must not reach past the chat.
+            for index in slide_from.0..slide_to.0 {
+                shapes.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                    shape.clip_rect = shape.clip_rect.intersect(clip);
+                });
+            }
         });
     }
     response
@@ -5847,8 +5855,10 @@ fn reply_on_double_click(response: &egui::Response, message: &Message, actions: 
 /// How far a trackpad swipe over a row must be when the fingers lift for it
 /// to reply, in points.
 const SWIPE_REPLY_DISTANCE: f32 = 90.0;
+/// How much further the bubble gives past the reply point, in points.
+const SWIPE_STRETCH: f32 = 24.0;
 /// A pause this long between scroll events ends a swipe that sent no phases,
-/// as on Windows and X11. The bubble waits this long after the fingers lift.
+/// as on X11. The bubble waits this long after the fingers lift.
 const SWIPE_REPLY_GAP: f64 = 0.12;
 /// macOS reports the coasting after a flick as a new touch, this soon after the lift.
 const SWIPE_COAST_GAP: f64 = 0.1;
@@ -5869,6 +5879,8 @@ struct Swipe {
     ended: bool,
     /// The coasting after the lift has begun, so the next touch is the reader's.
     coasted: bool,
+    /// The [`crate::touchpad::Touch`] this follows, where there is one.
+    touch: u32,
     last: f64,
 }
 
@@ -5925,6 +5937,37 @@ fn advance_swipe(
     matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) && swipe.end(toward)
 }
 
+/// Moves `swipe` on by one frame's scroll `events`, returning whether it now
+/// replies. `touch` says when the fingers lift where the events do not.
+fn follow_swipe(
+    swipe: &mut Swipe,
+    touch: Option<crate::touchpad::Touch>,
+    events: impl IntoIterator<Item = (Vec2, egui::TouchPhase)>,
+    now: f64,
+    toward: f32,
+) -> bool {
+    if let Some(touch) = touch.filter(|touch| touch.id != swipe.touch) {
+        *swipe = Swipe {
+            phased: true,
+            touch: touch.id,
+            ..Swipe::default()
+        };
+    }
+    let mut replies = false;
+    for (delta, phase) in events {
+        replies |= advance_swipe(swipe, delta, phase, now, toward);
+    }
+    let lifted = match touch {
+        Some(touch) => !touch.down,
+        // Without phases, the pause after the last event is the lift.
+        None => !swipe.phased && now - swipe.last > SWIPE_REPLY_GAP,
+    };
+    if lifted {
+        replies |= swipe.end(toward);
+    }
+    replies
+}
+
 /// A wheel event's travel in points. X11 touchpads report lines, as egui's
 /// scrolling counts them.
 fn wheel_points(unit: egui::MouseWheelUnit, delta: Vec2, line: f32, page: f32) -> Vec2 {
@@ -5936,13 +5979,14 @@ fn wheel_points(unit: egui::MouseWheelUnit, delta: Vec2, line: f32, page: f32) -
 }
 
 /// How far the bubble follows a swipe of `travel` toward the middle: one to
-/// one up to the reply, then with growing resistance.
+/// one up to the reply, then with growing resistance to a stop.
 fn slide_for(travel: f32) -> f32 {
     let travel = travel.max(0.0);
     if travel <= SWIPE_REPLY_DISTANCE {
         travel
     } else {
-        SWIPE_REPLY_DISTANCE + (travel - SWIPE_REPLY_DISTANCE) * 0.25
+        let past = (travel - SWIPE_REPLY_DISTANCE) * 0.25 / SWIPE_STRETCH;
+        SWIPE_REPLY_DISTANCE + SWIPE_STRETCH * (1.0 - (-past).exp())
     }
 }
 
@@ -5979,29 +6023,23 @@ fn reply_on_swipe(
         let line = ui
             .ctx()
             .options(|options| options.input_options.line_scroll_speed);
-        let mut replies = false;
-        for event in events {
-            if let egui::Event::MouseWheel {
+        let events = events.into_iter().filter_map(|event| match event {
+            egui::Event::MouseWheel {
                 unit, delta, phase, ..
-            } = event
-            {
-                let delta = wheel_points(unit, delta, line, row.height());
-                replies |= advance_swipe(&mut swipe, delta, phase, now, toward);
-            }
-        }
-        // Without phases, the pause after the last event is the lift.
-        if !swipe.phased && !swipe.ended && now - swipe.last > SWIPE_REPLY_GAP {
-            replies |= swipe.end(toward);
-        }
-        if replies {
+            } => Some((wheel_points(unit, delta, line, row.height()), phase)),
+            _ => None,
+        });
+        if follow_swipe(&mut swipe, crate::touchpad::touch(), events, now, toward) {
             actions.push(Action::Reply(message.id.clone()));
         }
         ui.ctx().data_mut(|data| data.insert_temp(id, swipe));
         if swipe.active(now) {
             target = Some(slide_for(swipe.x * toward));
-            // Ends a swipe without phases once its events stop.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(SWIPE_REPLY_GAP));
+            if !swipe.phased {
+                // Ends the swipe once its events stop.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(SWIPE_REPLY_GAP));
+            }
         }
     }
     if !matches!(message.content, Content::Revoked | Content::Call { .. })
@@ -6268,6 +6306,35 @@ mod swipe_reply_tests {
         assert!(advance_swipe(&mut swipe, Vec2::ZERO, End, 2.01, 1.0));
     }
 
+    /// Windows sends no phases, and coasts on after the fingers lift.
+    #[test]
+    fn a_touchpad_swipe_lasts_until_its_fingers_lift() {
+        use crate::touchpad::Touch;
+        let mut swipe = Swipe::default();
+        let mut frame = |id, down, x: f32, now| {
+            let events = (x != 0.0).then_some((vec2(x, 0.0), Move));
+            let touch = Some(Touch { id, down });
+            let replies = follow_swipe(&mut swipe, touch, events, now, 1.0);
+            (replies, swipe.active(now), swipe.x)
+        };
+        assert_eq!(frame(1, true, 60.0, 0.0), (false, true, 60.0));
+        assert_eq!(frame(1, true, 0.0, 3.0), (false, true, 60.0), "resting");
+        assert_eq!(frame(1, true, 40.0, 3.1), (false, true, 100.0));
+        assert_eq!(frame(1, false, 0.0, 3.2), (true, false, 100.0), "the lift");
+        assert_eq!(
+            frame(1, false, 300.0, 3.21),
+            (false, false, 100.0),
+            "coasting"
+        );
+        assert_eq!(
+            frame(2, true, 20.0, 3.25),
+            (false, true, 20.0),
+            "a new touch"
+        );
+        assert_eq!(frame(2, false, 0.0, 3.3), (false, false, 20.0), "too short");
+        assert!(frame(3, false, 95.0, 3.4).0, "a flick within one frame");
+    }
+
     #[test]
     fn a_quick_press_dragged_toward_the_middle_replies() {
         assert_eq!(
@@ -6334,10 +6401,9 @@ mod swipe_reply_tests {
     fn the_bubble_follows_the_fingers_then_resists() {
         assert_eq!(slide_for(-20.0), 0.0);
         assert_eq!(slide_for(45.0), 45.0);
-        assert_eq!(
-            slide_for(SWIPE_REPLY_DISTANCE + 40.0),
-            SWIPE_REPLY_DISTANCE + 10.0
-        );
+        let past = slide_for(SWIPE_REPLY_DISTANCE + 40.0) - SWIPE_REPLY_DISTANCE;
+        assert!((5.0..10.0).contains(&past), "{past}");
+        assert!(slide_for(5000.0) <= SWIPE_REPLY_DISTANCE + SWIPE_STRETCH);
     }
 }
 
