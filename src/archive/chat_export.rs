@@ -291,14 +291,15 @@ fn readable(content: &Content) -> String {
     }
 }
 
-/// Lists saved attachment slots and display names, including motion clips and carousel images.
+/// Lists saved attachment slots and display names, including motion clips,
+/// audio stickers' sounds and carousel images.
 /// Missing paths remain in the list so the transcript can report unavailable files.
 fn attachments(content: &Content) -> Vec<(Option<PathBuf>, String)> {
     let mut files = Vec::new();
     if let Some(media) = content.media() {
-        let name = match content {
-            Content::Document { file_name, .. } => file_name.clone(),
-            _ => media
+        let name = match content.document_name() {
+            Some(name) => name.to_owned(),
+            None => media
                 .path
                 .as_ref()
                 .and_then(|path| path.file_name())
@@ -312,6 +313,16 @@ fn attachments(content: &Content) -> Vec<(Option<PathBuf>, String)> {
             motion: Some(motion),
             ..
         } => files.push((motion.path.clone(), "motion.mp4".into())),
+        Content::Sticker {
+            audio: Some(audio), ..
+        } => {
+            let extension = audio
+                .path
+                .as_ref()
+                .and_then(|path| path.extension())
+                .map_or("ogg".into(), |extension| extension.to_string_lossy());
+            files.push((audio.path.clone(), format!("sound.{extension}")));
+        }
         Content::Interactive {
             card: Some(card), ..
         } => {
@@ -359,6 +370,64 @@ mod tests {
             pages: None,
         };
         row
+    }
+
+    /// An audio sticker exports its sound beside its picture, as a motion
+    /// photo exports its clip.
+    #[test]
+    fn audio_sticker_exports_its_sound() {
+        let sticker = Content::Sticker {
+            media: Media {
+                mime: "image/webp".into(),
+                size: 4,
+                width: None,
+                height: None,
+                album: None,
+                path: Some("/cache/sticker.webp".into()),
+                state: MediaState::Idle,
+            },
+            animated: false,
+            audio: Some(crate::model::Motion {
+                path: Some("/cache/sticker-audio.ogg".into()),
+                state: MediaState::Idle,
+            }),
+        };
+        assert_eq!(
+            attachments(&sticker),
+            vec![
+                (Some("/cache/sticker.webp".into()), "sticker.webp".into()),
+                (Some("/cache/sticker-audio.ogg".into()), "sound.ogg".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn interactive_document_export_uses_the_sender_filename() {
+        for path in [None, Some(PathBuf::from("/synthetic/invoice.pdf"))] {
+            let standalone = document("doc", path, "Invoice.pdf").content;
+            let Content::Document {
+                media,
+                file_name,
+                pages,
+                ..
+            } = &standalone
+            else {
+                panic!("document");
+            };
+            let interactive = Content::Interactive {
+                text: "Body".into(),
+                card: Some(Box::new(crate::model::InteractiveCard {
+                    document: Some(crate::model::InteractiveDocument {
+                        media: media.clone(),
+                        file_name: file_name.clone(),
+                        pages: *pages,
+                    }),
+                    ..Default::default()
+                })),
+            };
+            assert_eq!(attachments(&interactive), attachments(&standalone));
+            assert_eq!(attachments(&interactive)[0].1, "Invoice.pdf");
+        }
     }
 
     /// Text export retains Unicode, multiline bodies and stable ordering across archive pages.
