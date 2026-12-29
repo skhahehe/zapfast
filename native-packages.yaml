@@ -1,18 +1,28 @@
-# Shared CLI: gem install native-packages --version 0.11.0
+# Shared CLI: gem install native-packages --version 0.18.0
 ---
 schema: 1
 tool:
-  version: 0.11.0
+  version: 0.18.0
   nfpm: 2.47.0
 # Ubuntu 24.04 and Debian 13 use the t64 package names; older releases the
 # plain ones. Sound goes to PipeWire itself, else PulseAudio, else ALSA.
+# The RPM requires the library itself, as rpmbuild's automatic requires do,
+# not a package: Fedora and openSUSE name their packages differently
+# (alsa-lib and libasound2), and only the library's name is the same in both.
+# Both release targets are 64-bit, so every one carries the (64bit) mark.
 libraries:
   libasound.so.2:
     deb: libasound2t64 | libasound2
-    rpm: alsa-lib
+    rpm: libasound.so.2()(64bit)
   libpipewire-0.3.so.0:
     deb: libpipewire-0.3-0t64 | libpipewire-0.3-0
-    rpm: pipewire-libs
+    rpm: libpipewire-0.3.so.0()(64bit)
+  libgcc_s.so.1:
+    deb: libgcc-s1
+    rpm: libgcc_s.so.1()(64bit)
+  libstdc++.so.6:
+    deb: libstdc++6
+    rpm: libstdc++.so.6()(64bit)
 nfpm:
   name: zapfast
   maintainer: Carmine Paolino <carmine@paolino.me>
@@ -52,7 +62,7 @@ nfpm:
     file_info:
       mode: 493
   # native-packages adds the C library (libc6, glibc) at the version the
-  # binary needs: 2.36, as the release builds run in Debian 12.
+  # binary needs: 2.35, the newest symbol the Debian 12 build uses.
   overrides:
     deb:
       depends:
@@ -72,24 +82,42 @@ nfpm:
       - libpipewire-0.3-0t64 | libpipewire-0.3-0
       - libgcc-s1
       - libstdc++6
+    # The libraries ZapFast opens while running (OpenGL, the window system
+    # and the keyboard), by library name as above. native-packages adds the
+    # ones the binary links (sound, the C++ runtime) from libraries.
     rpm:
       depends:
-      - libglvnd-glx
-      - libglvnd-egl
+      - libGL.so.1()(64bit)
+      - libEGL.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libwayland-cursor.so.0()(64bit)
+      - libwayland-egl.so.1()(64bit)
+      - libX11.so.6()(64bit)
+      - libX11-xcb.so.1()(64bit)
+      - libXcursor.so.1()(64bit)
+      - libXi.so.6()(64bit)
+      - libXrandr.so.2()(64bit)
+    # The Arch package, for the pacman repository below; the AUR recipes
+    # (templates) are separate and unchanged. native-packages adds nothing
+    # to an Arch package's dependencies, so they are all named here: the
+    # AUR zapfast-bin's, plus the C library and the C++ runtime (gcc-libs).
+    archlinux:
+      depends:
+      - glibc
+      - gcc-libs
+      - alsa-lib
+      - libpipewire
+      - libglvnd
       - libxkbcommon
       - libxkbcommon-x11
-      - libwayland-client
-      - libwayland-cursor
-      - libwayland-egl
-      - libX11
-      - libX11-xcb
-      - libXcursor
-      - libXi
-      - libXrandr
-      - alsa-lib
-      - pipewire-libs
-      - libgcc
-      - libstdc++
+      - wayland
+      - libx11
+      - libxcb
+      - libxcursor
+      - libxi
+      - libxrandr
   rpm:
     buildhost: github-actions
 # Windows code and installers are signed through Azure Artifact Signing as
@@ -139,7 +167,13 @@ targets:
     formats:
     - deb
     - rpm
+    - archlinux
     - appimage
+    # Points AppImageUpdate and the updaters built on it at the newest stable
+    # release's .zsync file for this architecture, which native-packages
+    # writes beside the AppImage and attaches to the release with it.
+    appimage:
+      update_information: gh-releases-zsync|crmne|zapfast|latest|zapfast-*-x86_64.AppImage.zsync
     input:
       local: dist/zapfast-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz
       release_asset: zapfast-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz
@@ -151,7 +185,10 @@ targets:
     formats:
     - deb
     - rpm
+    - archlinux
     - appimage
+    appimage:
+      update_information: gh-releases-zsync|crmne|zapfast|latest|zapfast-*-aarch64.AppImage.zsync
     input:
       local: dist/zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
@@ -226,4 +263,46 @@ repositories:
     version_file: ".SRCINFO"
     version_pattern: "^\\s*pkgver = (\\S+)"
     publish: push
+# The signed repositories at https://pkgs.plenty.is that Linux machines
+# install and update ZapFast from, shared with Takt and the other apps
+# published there under one name, "plenty": the DEB in apt, the RPM in dnf
+# and the Arch package in pacman. beta: each has a beta channel, a
+# repository of its own named plenty-beta in its beta/ folder: a prerelease
+# goes there alone, a stable release to the stable channel and then to the
+# beta one. packaging.yml publishes only when the repository variable
+# PUBLISH_HOSTED is true. keep: the versions of each package a channel
+# holds, so a bad release can be rolled back.
+apt:
+  url: https://pkgs.plenty.is/apt
+  name: plenty
+  signing_key: B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+  keep: 5
+  beta: true
+  bucket:
+    endpoint: https://7750c5bde5546d783eb87779b06ea410.r2.cloudflarestorage.com
+    name: pkgs
+    prefix: apt
+    region: auto
+dnf:
+  url: https://pkgs.plenty.is/rpm
+  name: plenty
+  signing_key: B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+  keep: 5
+  beta: true
+  bucket:
+    endpoint: https://7750c5bde5546d783eb87779b06ea410.r2.cloudflarestorage.com
+    name: pkgs
+    prefix: rpm
+    region: auto
+pacman:
+  url: https://pkgs.plenty.is/arch
+  name: plenty
+  signing_key: B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+  keep: 5
+  beta: true
+  bucket:
+    endpoint: https://7750c5bde5546d783eb87779b06ea410.r2.cloudflarestorage.com
+    name: pkgs
+    prefix: arch
+    region: auto
 version_file: Cargo.toml

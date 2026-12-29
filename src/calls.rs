@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use egui::ColorImage;
@@ -53,6 +53,9 @@ const PREVIEW_SHORT_SIDE: usize = 180;
 const VIDEO_FPS: u32 = TOP_TIER.fps;
 /// RTP video clock (90 kHz) divided by the capture cadence.
 const VIDEO_TS_STRIDE: u32 = 90_000 / VIDEO_FPS;
+/// How long a call may ring here with no word of how it ended. WhatsApp stops ringing an
+/// unanswered call well within this, so a call still ringing past it lost its ending.
+pub const RING_LIMIT: Duration = Duration::from_secs(120);
 /// How often the decoder, while it waits for the peer's first keyframe, asks for one again.
 const FIRST_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// After a frame failed to reach the engine, how long before another keyframe is tried.
@@ -169,6 +172,8 @@ pub struct CallUpdate {
     pub started: Option<Instant>,
     pub muted: bool,
     pub camera_on: bool,
+    /// Whether the person silenced the speaker here; the peer is not told.
+    pub speaker_muted: bool,
     /// Whether the peer's picture has started arriving.
     pub remote_video: bool,
     /// Whether the peer asked to turn a voice call into a video call and waits for an answer.
@@ -235,6 +240,7 @@ impl CallUpdate {
             started: None,
             muted: false,
             camera_on: false,
+            speaker_muted: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -282,6 +288,22 @@ pub struct DeviceList {
     pub cameras: Vec<CameraDevice>,
 }
 
+impl DeviceList {
+    /// The name the machine lists a device under, if it lists it.
+    pub fn label(&self, kind: DeviceKind, id: &str) -> Option<&str> {
+        match kind {
+            DeviceKind::Microphone => self
+                .microphones
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| &d.label),
+            DeviceKind::Speaker => self.speakers.iter().find(|d| d.id == id).map(|d| &d.label),
+            DeviceKind::Camera => self.cameras.iter().find(|d| d.id == id).map(|d| &d.label),
+        }
+        .map(String::as_str)
+    }
+}
+
 /// Which of the three kinds of call device a selection belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -313,24 +335,7 @@ pub struct LostDevice {
 
 /// The friendliest name for `id` in `list`: the description the picker showed, or the node itself.
 pub fn device_name(list: &DeviceList, kind: DeviceKind, id: &str) -> String {
-    let label = match kind {
-        DeviceKind::Microphone => list
-            .microphones
-            .iter()
-            .find(|device| device.id == id)
-            .map(|device| device.label.clone()),
-        DeviceKind::Speaker => list
-            .speakers
-            .iter()
-            .find(|device| device.id == id)
-            .map(|device| device.label.clone()),
-        DeviceKind::Camera => list
-            .cameras
-            .iter()
-            .find(|device| device.id == id)
-            .map(|device| device.label.clone()),
-    };
-    label.unwrap_or_else(|| id.to_owned())
+    list.label(kind, id).unwrap_or(id).to_owned()
 }
 
 /// Checks selections against what the machine has, falling back to the system default.
@@ -402,6 +407,19 @@ pub fn default_camera(list: &DeviceList, camera: Option<String>) -> Option<Strin
         // A camera the machine no longer has, or no choice at all: the first one it does have.
         _ => list.cameras.first().map(|camera| camera.id.clone()),
     }
+}
+
+/// The camera picked that the machine no longer reports, which [`default_camera`] replaces with
+/// the first one it has. An empty list says nothing about what is plugged in, so it loses nothing.
+pub fn lost_camera(list: &DeviceList, camera: Option<&str>) -> Option<LostDevice> {
+    let id = camera.filter(|id| !id.is_empty())?;
+    if list.cameras.is_empty() || list.cameras.iter().any(|c| c.id == id) {
+        return None;
+    }
+    Some(LostDevice {
+        kind: DeviceKind::Camera,
+        name: device_name(list, DeviceKind::Camera, id),
+    })
 }
 
 /// The corner preview's size for a capture of `capture`, in the capture's own orientation.
@@ -477,6 +495,26 @@ pub use crate::call_audio::{AudioInput, AudioOutput, RATE};
 /// the check follows the same selections the streams will.
 fn missing_audio_device(microphone: Option<&str>, speaker: Option<&str>) -> Option<&'static str> {
     crate::call_audio::unavailable(microphone, speaker)
+}
+
+/// How long a call waits for WhatsApp to name its peer's privacy id.
+const PRIVACY_ID_WAIT: Duration = Duration::from_secs(10);
+
+/// Asks WhatsApp for the privacy id of someone to call when none is known, as for a contact no
+/// message was exchanged with since linking: the call's media keys are made from it, and without
+/// it the offer fails (#1090). A lookup that fails leaves the refusal to the offer itself.
+async fn learn_privacy_id(client: &Client, peer: &Jid) {
+    if peer.is_lid() || !matches!(client.get_lid_pn_entry(peer).await, Ok(None)) {
+        return;
+    }
+    let contacts = client.contacts();
+    let asked = contacts.get_user_info(std::slice::from_ref(peer));
+    match tokio::time::timeout(PRIVACY_ID_WAIT, asked).await {
+        Ok(Ok(_)) => {}
+        // The error can name the peer, and this log ships.
+        Ok(Err(_)) => log::warn!("[CALL] the peer's privacy id could not be asked for"),
+        Err(_) => log::warn!("[CALL] WhatsApp did not name the peer's privacy id in time"),
+    }
 }
 
 /// The same check, run where it cannot stall the caller.
@@ -564,7 +602,6 @@ struct RemoteStream {
 /// A device change starts a fresh thread rather than telling this one to switch: a running encoder
 /// carries state the new device's stream cannot inherit.
 struct CameraCapture {
-    timed: async_channel::Receiver<TimedVideoFrame>,
     /// Cleared when the camera is no longer wanted, and read by the capture loop between frames.
     running: Arc<AtomicBool>,
     /// Set when the engine needs a keyframe; the next frame is encoded as one.
@@ -588,13 +625,16 @@ impl CameraCapture {
     /// delivers, so a call never signals video it cannot send. Blocking: call it off the async loop.
     ///
     /// `rate` is what the call's rate control last decided; the thread reads it between frames.
+    /// The frames go into the call's own `line`, which outlives this camera, so the engine keeps
+    /// reading from the same place when the camera is switched or turned off and on.
     fn start(
         device: Option<String>,
+        line: FrameLine,
         ticks: async_channel::Sender<VideoTick>,
         rate: Arc<RateShare>,
         diag: Arc<crate::call_diag::CallVideo>,
     ) -> Result<Self> {
-        let (frames, timed) = async_channel::bounded::<TimedVideoFrame>(4);
+        let (id, carried_us) = line.next_camera();
         let running = Arc::new(AtomicBool::new(true));
         let keyframe = Arc::new(AtomicBool::new(false));
         let (ready, came_up) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -611,13 +651,15 @@ impl CameraCapture {
                     keyframe: &forced,
                     rate: &rate,
                     diag: &diag,
+                    line: &line,
+                    id,
+                    carried_us,
                 };
-                capture(device, frames, ticks, controls, ready);
+                capture(device, ticks, controls, ready);
                 let _ = done.send(());
             })
             .context("camera thread could not be started")?;
         let capture = Self {
-            timed,
             running,
             keyframe,
             finished,
@@ -654,6 +696,87 @@ struct CaptureAlive(Arc<AtomicBool>);
 impl Drop for CaptureAlive {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Where a call's encoded camera frames go, for the whole call: one channel the engine reads, and
+/// one origin their timestamps count from.
+///
+/// Both outlive any one camera. A camera switched mid-call used to bring a channel of its own,
+/// which the engine never read (it kept the closed one of the camera before), and a clock that
+/// started again from zero, whose frames the peer took for older than the picture it already
+/// showed. Either froze the peer's picture on the last frame until the call ended.
+#[derive(Clone)]
+struct FrameLine {
+    tx: async_channel::Sender<TimedVideoFrame>,
+    rx: async_channel::Receiver<TimedVideoFrame>,
+    origin: Instant,
+    /// Which camera may send and the newest frame's time. One lock covers handing the line to a
+    /// new camera, letting go of what the old one queued, and each checked send, so a camera
+    /// whose thread outlived its stop can never queue a frame behind the new camera's keyframe.
+    gate: Arc<std::sync::Mutex<Gate>>,
+}
+
+#[derive(Default)]
+struct Gate {
+    /// The camera that may send: each start takes the next.
+    current: u64,
+    /// The newest frame's time, in microseconds from `origin`, so a new camera's first timestamp
+    /// comes after the last one sent even when its frame rate rounds differently. `None` until a
+    /// frame is stamped, which tells "nothing sent" from a frame at the very origin.
+    latest_us: Option<u64>,
+}
+
+/// What became of a frame handed to [`FrameLine::send`].
+#[derive(Debug, PartialEq, Eq)]
+enum Sent {
+    Queued,
+    /// The queue is full: the wire is behind.
+    Full,
+    /// Another camera has started.
+    Stopped,
+}
+
+impl FrameLine {
+    fn new() -> Self {
+        let (tx, rx) = async_channel::bounded::<TimedVideoFrame>(4);
+        Self {
+            tx,
+            rx,
+            origin: Instant::now(),
+            gate: Arc::default(),
+        }
+    }
+
+    fn gate(&self) -> std::sync::MutexGuard<'_, Gate> {
+        self.gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes the next camera the only one that may send, lets go of frames the one before left
+    /// queued (so the new camera's first frame, a keyframe, is the next the engine sends), and
+    /// returns the new camera's number and the time of the last frame stamped.
+    fn next_camera(&self) -> (u64, Option<u64>) {
+        let mut gate = self.gate();
+        gate.current += 1;
+        while self.rx.try_recv().is_ok() {}
+        (gate.current, gate.latest_us)
+    }
+
+    /// Queues `frame`, stamped `us` from the origin, if camera `id` is still the one that may send.
+    fn send(&self, id: u64, frame: TimedVideoFrame, us: Option<u64>) -> Sent {
+        let mut gate = self.gate();
+        if gate.current != id {
+            return Sent::Stopped;
+        }
+        if let Some(us) = us {
+            gate.latest_us = Some(gate.latest_us.map_or(us, |latest| latest.max(us)));
+        }
+        match self.tx.try_send(frame) {
+            Ok(()) => Sent::Queued,
+            Err(_) => Sent::Full,
+        }
     }
 }
 
@@ -694,6 +817,8 @@ pub struct VideoPipeline {
     ticks: async_channel::Sender<VideoTick>,
     remote_tx: async_channel::Sender<VideoFrame>,
     camera: Option<CameraCapture>,
+    /// Where every camera of this call sends its frames.
+    line: FrameLine,
     device: Option<String>,
     /// How much the camera sends, adapted to the peer's reports. It outlives a camera switch: the
     /// path has not changed because the camera did.
@@ -735,11 +860,13 @@ impl VideoPipeline {
         decode_remote(remote_rx, ticks.clone(), Arc::clone(&diag));
         let rate_share = Arc::new(RateShare::default());
         let rate = RateControl::new(Arc::clone(&rate_share));
+        let line = FrameLine::new();
         // A machine without a camera, or one whose camera is busy, still takes part in a video
         // call: it sees the other side, its own camera reads as off, and the camera button says
         // why when pressed.
         let camera = match CameraCapture::start(
             device.clone(),
+            line.clone(),
             ticks.clone(),
             Arc::clone(&rate_share),
             Arc::clone(&diag),
@@ -755,6 +882,7 @@ impl VideoPipeline {
                 ticks,
                 remote_tx,
                 camera,
+                line,
                 device,
                 rate,
                 rate_share,
@@ -817,7 +945,7 @@ impl VideoPipeline {
         let (empty_tx, empty) = async_channel::bounded::<Vec<u8>>(1);
         drop(empty_tx);
         let timed = match &self.camera {
-            Some(camera) => camera.timed.clone(),
+            Some(_) => self.line.rx.clone(),
             // No camera running: a closed timestamped channel, so the feed simply sees no frames.
             None => {
                 let (unused, closed) = async_channel::bounded::<TimedVideoFrame>(1);
@@ -846,6 +974,7 @@ impl VideoPipeline {
     pub async fn resume_camera(&mut self, device: Option<String>) -> Result<()> {
         let previous = self.camera.take();
         self.device = device.clone();
+        let line = self.line.clone();
         let ticks = self.ticks.clone();
         let rate = Arc::clone(&self.rate_share);
         let diag = Arc::clone(&self.diag);
@@ -853,7 +982,7 @@ impl VideoPipeline {
         // races it for the device.
         let camera = tokio::task::spawn_blocking(move || {
             drop(previous);
-            CameraCapture::start(device, ticks, rate, diag)
+            CameraCapture::start(device, line, ticks, rate, diag)
         })
         .await
         .map_err(|error| anyhow!("the camera thread failed: {error}"))??;
@@ -891,7 +1020,6 @@ impl VideoPipeline {
 /// camera.
 fn capture(
     device: Option<String>,
-    timed: async_channel::Sender<TimedVideoFrame>,
     ticks: async_channel::Sender<VideoTick>,
     controls: CaptureControls<'_>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
@@ -920,7 +1048,7 @@ fn capture(
     };
     // The camera and the encoder are both up: only now is a video call worth signaling.
     let _ = ready.send(Ok(()));
-    capture_frames(&mut source, controls, &timed, &ticks, plan, encoder);
+    capture_frames(&mut source, controls, &ticks, plan, encoder);
     source.stop();
 }
 
@@ -930,6 +1058,12 @@ struct CaptureControls<'a> {
     stopping: &'a AtomicBool,
     /// Set when the engine needs a keyframe; the next frame sent is encoded as one.
     keyframe: &'a AtomicBool,
+    /// Where the frames go, and the timeline they continue.
+    line: &'a FrameLine,
+    /// This camera's number on the line ([`FrameLine::send`]).
+    id: u64,
+    /// When the last frame on the line was stamped, which this camera's timeline carries on from.
+    carried_us: Option<u64>,
     /// The rate and the picture size the call's rate control last chose.
     rate: &'a RateShare,
     /// Where what is sent is counted, and dumped when asked.
@@ -1100,13 +1234,15 @@ fn set_encoder_bitrate(encoder: &mut openh264::encoder::Encoder, bitrate: u32) -
 fn capture_frames(
     source: &mut crate::camera::Source,
     controls: CaptureControls<'_>,
-    timed: &async_channel::Sender<TimedVideoFrame>,
     ticks: &async_channel::Sender<VideoTick>,
     mut plan: SendPlan,
     mut encoder: CameraEncoder,
 ) {
     let mut bytes = vec![0u8; plan.frame_len()];
-    let mut clock = FrameClock::new(Instant::now(), plan.sent_fps());
+    // From the call's own origin, not this camera's start: a camera switched or turned on again
+    // carries on the timeline where the last one left it.
+    let line = controls.line;
+    let mut clock = FrameClock::new(line.origin, plan.sent_fps()).after(controls.carried_us);
     let mut cadence = Cadence::new(plan.camera_fps);
     // Camera frames since the last one sent; the next is sent when this reaches zero.
     let mut countdown = 0u32;
@@ -1163,28 +1299,26 @@ fn capture_frames(
         };
         countdown = if send { plan.every - 1 } else { countdown - 1 };
         // A camera that slows down in the dark, or never ran at the rate it claimed, gets a new
-        // fraction, so the frames sent stay close to the step's rate.
+        // fraction, so the frames sent stay close to the step's rate. The encoder is rebuilt even
+        // when the fraction stays: its keyframe period and rate budget are counted in frames.
         if let Some(measured) = cadence.observe(captured) {
             let next = SendPlan::new(plan.full, measured, plan.setting);
-            if next.every != plan.every {
-                match CameraEncoder::new(&next) {
-                    Ok(fresh) => {
-                        encoder = fresh;
-                        clock.respace(next.sent_fps());
-                        plan = next;
-                        countdown = 0;
-                        log::info!(
-                            "[CALL] camera runs at {measured:.1} fps, sending {}",
-                            plan.describe()
-                        );
-                    }
-                    Err(error) => {
-                        log::warn!("[CALL] the camera encoder could not restart: {error}")
-                    }
+            match CameraEncoder::new(&next) {
+                Ok(mut fresh) => {
+                    // Keep the FEC-adjusted rate; the plan's is the whole wire rate.
+                    fresh.set_bitrate(encoder.wanted);
+                    encoder = fresh;
+                    clock.respace(next.sent_fps());
+                    plan = next;
+                    countdown = 0;
+                    log::info!(
+                        "[CALL] camera runs at {measured:.1} fps, sending {}",
+                        plan.describe()
+                    );
                 }
-            } else {
-                plan.camera_fps = measured;
-                clock.respace(plan.sent_fps());
+                Err(error) => {
+                    log::warn!("[CALL] the camera encoder could not restart: {error}")
+                }
             }
         }
         if !send {
@@ -1224,16 +1358,21 @@ fn capture_frames(
                         .timestamp(clock.stamp(captured))
                         .captured_at(captured_at)
                         .build();
-                    // A full queue means the wire is behind. The frame is dropped, which leaves the
-                    // peer's decoder without its reference, so the next frame sent starts afresh,
-                    // and the rate control hears that the path carries less than is sent.
-                    if timed.try_send(frame).is_err() {
-                        resync = true;
-                        controls.rate.note_queue_drop();
-                    } else {
-                        controls.rate.note_sent(len);
-                        if keyframe {
-                            resync = false;
+                    match line.send(controls.id, frame, clock.last_us()) {
+                        // Another camera has started: this one's thread outlived its stop.
+                        Sent::Stopped => break,
+                        // A full queue means the wire is behind. The frame is dropped, which leaves
+                        // the peer's decoder without its reference, so the next frame sent starts
+                        // afresh, and the rate control hears that the path carries less than is sent.
+                        Sent::Full => {
+                            resync = true;
+                            controls.rate.note_queue_drop();
+                        }
+                        Sent::Queued => {
+                            controls.rate.note_sent(len);
+                            if keyframe {
+                                resync = false;
+                            }
                         }
                     }
                 }
@@ -1643,6 +1782,9 @@ pub struct Call {
     /// When the call was placed or began to ring, Unix seconds: the time its
     /// entry in the chat carries.
     began: i64,
+    /// When the call was made here, on the monotonic clock: how long a ring has lasted is measured
+    /// from it, so a change to the computer's clock never ends or prolongs one.
+    rang: std::time::Instant,
     /// The roster of a group call; `None` for a one-to-one call.
     group: Option<GroupRoster>,
     /// The task joining a call link, until it has joined: hanging up stops it.
@@ -1668,6 +1810,20 @@ struct GroupRoster {
     /// Us (our privacy id and phone number), on a call we started: the roster lists our own entry
     /// as on the call from the start, which is not anyone answering.
     own: Vec<Jid>,
+    /// The people the service has reported as on the call, one record per person, as the snapshot
+    /// that first named them did, so someone who leaves before the end is still counted as having
+    /// been on it.
+    seen: Vec<GroupCallParticipant>,
+}
+
+/// Whether two roster records are the same person. The service names one person by phone number
+/// in one snapshot and by privacy id in another, or by both at once.
+fn same_person(first: &GroupCallParticipant, second: &GroupCallParticipant) -> bool {
+    let ids = |person: &GroupCallParticipant| {
+        std::iter::once(person.jid.to_non_ad()).chain(person.pn.as_ref().map(Jid::to_non_ad))
+    };
+    let theirs: Vec<Jid> = ids(second).collect();
+    ids(first).any(|id| theirs.contains(&id))
 }
 
 impl GroupRoster {
@@ -1680,6 +1836,23 @@ impl GroupRoster {
             };
             person.is_connected() && !self.own.iter().any(ours)
         })
+    }
+
+    /// Notes everyone a newer snapshot puts on the call. A snapshot is the whole roster, so a
+    /// member who has left is in none that follows: they are remembered here, where the call's
+    /// history entry is what needs them, while `participants` stays the newest word on who is on
+    /// the call now. Our own entry is remembered with the rest; the worker, which knows which id
+    /// is ours, leaves it out of the count.
+    fn note_joined(&mut self, update: &GroupCallUpdate) {
+        for person in &update.participants {
+            if !person.is_connected() {
+                continue;
+            }
+            if self.seen.iter().any(|known| same_person(known, person)) {
+                continue;
+            }
+            self.seen.push(person.clone());
+        }
     }
 
     /// The roster an offer rang with: `None` unless the offer is a group call's.
@@ -1716,6 +1889,7 @@ impl GroupRoster {
             return false;
         }
         self.transaction = Some(update.transaction_id);
+        self.note_joined(update);
         if self.participants == update.participants {
             return false;
         }
@@ -1859,6 +2033,10 @@ impl Call {
             // The camera, if one started, is released as the pipeline drops.
             return Err(Cancelled.into());
         }
+        learn_privacy_id(client, &peer).await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
         let far_end = crate::call_audio::FarEnd::new();
         let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
         let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
@@ -1911,6 +2089,7 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
                 microphone,
@@ -1925,7 +2104,8 @@ impl Call {
     }
 
     /// Records an incoming offer so the UI can ask the user. No media exists until they answer,
-    /// and answering opens the system's default devices unless others are picked meanwhile.
+    /// and answering opens the system's default devices unless others are picked meanwhile
+    /// ([`Call::prefer_devices`] starts them from Settings).
     pub fn ringing(chat: String, incoming: Box<IncomingCall>, video: bool) -> Self {
         let call_id = incoming.action.call_id().to_owned();
         let group = GroupRoster::of_offer(&incoming);
@@ -1958,6 +2138,7 @@ impl Call {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: std::time::Instant::now(),
             group,
             join_task: None,
         }
@@ -1973,11 +2154,19 @@ impl Call {
         generation: u64,
         token: String,
         video: bool,
-        camera: Option<String>,
+        devices: ResolvedDevices,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, String>>,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        let ResolvedDevices {
+            microphone,
+            speaker,
+            camera,
+            lost_devices,
+        } = devices;
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -1994,8 +2183,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2040,12 +2229,13 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
-                lost_devices: Vec::new(),
+                lost_devices,
                 group: Some(GroupRoster {
                     link: true,
                     ..GroupRoster::default()
@@ -2068,14 +2258,22 @@ impl Call {
         generation: u64,
         chat: String,
         video: bool,
-        camera: Option<String>,
+        devices: ResolvedDevices,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, GroupRefusal>>,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
         let group: Jid = chat
             .parse()
             .map_err(|error| anyhow!("not a WhatsApp JID: {error}"))?;
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        let ResolvedDevices {
+            microphone,
+            speaker,
+            camera,
+            lost_devices,
+        } = devices;
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -2090,8 +2288,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2153,12 +2351,13 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
-                lost_devices: Vec::new(),
+                lost_devices,
                 group: Some(GroupRoster {
                     own,
                     ..GroupRoster::default()
@@ -2278,9 +2477,26 @@ impl Call {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: std::time::Instant::now(),
             group: None,
             join_task: None,
         }
+    }
+
+    /// An incoming call this side has already picked up, for a test: the offer is spent, the way
+    /// [`Call::answer`] leaves it.
+    #[cfg(test)]
+    pub(crate) fn test_answered(chat: &str) -> Self {
+        Self {
+            phase: CallPhase::Accepted,
+            ..Self::test_snapshot(chat)
+        }
+    }
+
+    /// Whether there is an offer to answer: an incoming call nobody has picked up yet. Answering
+    /// hands the offer to the library, so a call already answered has none.
+    pub fn answerable(&self) -> bool {
+        self.incoming.is_some()
     }
 
     /// The WhatsApp call id, which is how signaling for this call is told from any other's.
@@ -2320,6 +2536,7 @@ impl Call {
                 .video_pipe
                 .as_ref()
                 .is_some_and(VideoPipeline::camera_running),
+            speaker_muted: self.speaker.as_ref().is_some_and(AudioOutput::is_muted),
             remote_video: self.remote_video,
             video_requested: self.peer_video_request.is_some(),
             outcome: self.outcome,
@@ -2348,6 +2565,21 @@ impl Call {
         self.video
     }
 
+    /// Everyone the call service reported as on a group call, over every roster it sent, each
+    /// person once and under the id their tile is drawn under: one who joined and left before the
+    /// end still counts as having been on the call, and one the service only asked to it does not.
+    /// `None` for a one-to-one call. Our own entry is among them when the service lists it, which
+    /// it does on a call we started; the caller knows which id is ours and leaves it out.
+    pub fn group_people(&self) -> Option<Vec<String>> {
+        self.group.as_ref().map(|roster| {
+            roster
+                .seen
+                .iter()
+                .map(participant_id)
+                .collect::<Vec<String>>()
+        })
+    }
+
     /// The id that tells one call from the next, for a caller that keeps the last snapshot.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -2356,6 +2588,13 @@ impl Call {
     /// Says which picked devices are not the ones in use, for the call screen to word.
     pub fn set_lost_devices(&mut self, lost: Vec<LostDevice>) {
         self.lost_devices = lost;
+    }
+
+    /// Adds one device the machine no longer has, replacing an older warning of its kind and
+    /// keeping the others.
+    pub fn note_lost_device(&mut self, lost: LostDevice) {
+        self.lost_devices.retain(|known| known.kind != lost.kind);
+        self.lost_devices.push(lost);
     }
 
     /// Picks up streams that had to reopen on the system default, and forgets the selections they
@@ -2441,6 +2680,21 @@ impl Call {
                 .video_pipe
                 .as_ref()
                 .is_some_and(|pipe| !pipe.camera_running())
+    }
+
+    /// Starts a ringing call's selections from the devices picked in Settings, so answering opens
+    /// those, and turning video on in an answered voice call opens the picked camera. A call whose
+    /// media is up keeps its own.
+    pub fn prefer_devices(&mut self, preferred: &crate::settings::DevicePreferences) {
+        if self.mic.is_some() || self.speaker.is_some() || self.video_pipe.is_some() {
+            return;
+        }
+        self.microphone.clone_from(&preferred.microphone);
+        self.speaker_device.clone_from(&preferred.speaker);
+        // A voice call takes the camera too: answering resolves an unset camera to the first one
+        // the machine reports and keeps it, so turning video on later would open that one rather
+        // than the camera picked in Settings.
+        self.camera.clone_from(&preferred.camera);
     }
 
     /// The devices picked so far: what a call that has not started media yet should bind to, so a
@@ -3093,6 +3347,36 @@ impl Call {
         self.ended_by(outcome)
     }
 
+    /// Whether a call ringing here has rung longer than [`RING_LIMIT`]: the stanza that ended it
+    /// never arrived, lost to a dropped connection or a missed event, and it is over all the same.
+    pub fn ring_lapsed(&self, now: std::time::Instant) -> bool {
+        self.phase == CallPhase::Incoming && now.saturating_duration_since(self.rang) > RING_LIMIT
+    }
+
+    /// Puts a call's ring `ago` in the past, for tests of what a long ring does.
+    #[cfg(test)]
+    pub fn rang_ago(&mut self, ago: Duration) {
+        self.rang = Instant::now() - ago;
+    }
+
+    /// Ends a call whose ring lapsed (see [`Call::ring_lapsed`]) as a missed call.
+    ///
+    /// Left alone, it would hold the account's one call slot for good, and every later offer would
+    /// be refused as busy: the caller hears one ring and the call drops, until ZapFast restarts.
+    pub fn lapse_ring(&mut self) -> Option<CallUpdate> {
+        if self.phase != CallPhase::Incoming {
+            return None;
+        }
+        log::warn!(
+            "[CALL] the ring lapsed with no word of its end call_id={}",
+            self.call_id
+        );
+        self.phase = CallPhase::Failed;
+        self.outcome = Some(CallOutcome::Missed);
+        self.cleanup();
+        Some(self.update())
+    }
+
     /// The call was resolved on another of the account's devices (`elsewhere` says how), or the
     /// caller gave up (`None`).
     ///
@@ -3371,6 +3655,16 @@ impl Call {
         self.update()
     }
 
+    /// Silences the speaker here, or lets it play again. The peer is not told: this is not the
+    /// call's mute, which is the microphone's, only what this computer plays.
+    pub fn set_speaker_muted(&mut self, muted: bool) -> CallUpdate {
+        if let Some(speaker) = &self.speaker {
+            speaker.set_muted(muted);
+        }
+        log::info!("[CALL] speaker muted={muted}");
+        self.update()
+    }
+
     /// Rebinds the speaker. The engine's channel is untouched.
     pub fn set_speaker(&mut self, device: Option<String>) -> CallUpdate {
         self.speaker_device = device.clone();
@@ -3618,19 +3912,18 @@ mod tests {
     fn pipeline_with_a_running_camera() -> VideoPipeline {
         let (ticks, _ticks_rx) = async_channel::bounded::<VideoTick>(2);
         let (remote_tx, _remote_rx) = async_channel::bounded::<VideoFrame>(8);
-        let (_frames, timed) = async_channel::bounded::<TimedVideoFrame>(4);
-        // No thread behind it: its end of the channel is already dropped.
+        // No thread behind it.
         let (_done, finished) = std::sync::mpsc::channel();
         let rate_share = Arc::new(RateShare::default());
         VideoPipeline {
             ticks,
             remote_tx,
             camera: Some(CameraCapture {
-                timed,
                 running: Arc::new(AtomicBool::new(true)),
                 keyframe: Arc::new(AtomicBool::new(false)),
                 finished,
             }),
+            line: FrameLine::new(),
             device: None,
             rate: RateControl::new(Arc::clone(&rate_share)),
             rate_share,
@@ -3638,6 +3931,75 @@ mod tests {
             report_extension: Vec::new(),
             peer_jitter: None,
             diag: Arc::new(crate::call_diag::CallVideo::new("test")),
+        }
+    }
+
+    /// The engine keeps reading the same frames however many cameras the call goes through.
+    ///
+    /// A switched camera used to bring a channel of its own that nothing handed the engine, so the
+    /// peer's picture froze on the last frame of the camera before until the call ended.
+    #[test]
+    fn a_switched_camera_sends_where_the_engine_already_reads() {
+        let pipe = pipeline_with_a_running_camera();
+        let engine = pipe.source().timed_frames().expect("a timed source");
+        let frame = |byte: u8| {
+            TimedVideoFrame::builder()
+                .data(vec![byte])
+                .timestamp(u32::from(byte))
+                .build()
+        };
+
+        let (first, carried) = pipe.line.next_camera();
+        assert_eq!(carried, None, "nothing has been sent yet");
+        assert_eq!(pipe.line.send(first, frame(1), Some(0)), Sent::Queued);
+        // The switch: whatever the first camera left queued goes, and a second one takes over.
+        let (second, carried) = pipe.line.next_camera();
+        assert_eq!(carried, Some(0), "a frame at the very origin still counts");
+        // The first camera's thread outlived its stop: its frame never reaches the queue.
+        assert_eq!(pipe.line.send(first, frame(9), Some(40_000)), Sent::Stopped);
+        assert_eq!(pipe.line.send(second, frame(2), Some(80_000)), Sent::Queued);
+
+        let got = engine
+            .try_recv()
+            .expect("the new camera's frame reaches the engine");
+        assert_eq!(got.data, vec![2]);
+        assert!(
+            engine.try_recv().is_err(),
+            "the old camera's frames were let go"
+        );
+        assert_eq!(pipe.line.next_camera().1, Some(80_000));
+    }
+
+    /// The old camera's check and send, and the new camera's handoff and drain, never interleave:
+    /// a stale frame is either queued before the drain (and let go) or refused.
+    #[test]
+    fn an_old_camera_racing_a_switch_never_queues_behind_the_new_one() {
+        let frame = |byte: u8| {
+            TimedVideoFrame::builder()
+                .data(vec![byte])
+                .timestamp(u32::from(byte))
+                .build()
+        };
+        for _ in 0..200 {
+            let line = FrameLine::new();
+            let (old, _) = line.next_camera();
+            let racer = {
+                let line = line.clone();
+                std::thread::spawn(
+                    move || {
+                        while line.send(old, frame(1), Some(1)) != Sent::Stopped {}
+                    },
+                )
+            };
+            std::thread::yield_now();
+            let (new, _) = line.next_camera();
+            racer.join().expect("the old camera's thread");
+            assert_eq!(line.send(new, frame(2), Some(2)), Sent::Queued);
+            assert_eq!(
+                line.rx.try_recv().expect("a frame").data,
+                vec![2],
+                "the new camera's frame is the first the engine reads"
+            );
         }
     }
 
@@ -3927,6 +4289,7 @@ mod tests {
             started: None,
             muted: false,
             camera_on,
+            speaker_muted: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -4654,6 +5017,7 @@ mod tests {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: std::time::Instant::now(),
             group: None,
             join_task: None,
         }
@@ -4886,6 +5250,80 @@ mod tests {
         assert_eq!(ended.outcome, Some(CallOutcome::NoAnswer));
     }
 
+    /// The people on a group call come from every roster the service sent: someone who joined and
+    /// left before the end is still one of them, someone it only asked is not, and one member
+    /// named by two ids is one person. A one-to-one call has no roster to name anyone from.
+    #[tokio::test]
+    async fn a_group_calls_people_are_everyone_who_was_on_it() {
+        let mut call = dialing();
+        assert_eq!(call.group_people(), None, "a one-to-one call has no roster");
+        call.chat = GROUP.to_owned();
+        call.group = Some(GroupRoster {
+            own: vec!["200000000000099@lid".parse().unwrap()],
+            ..GroupRoster::default()
+        });
+        assert_eq!(call.group_people(), Some(Vec::new()), "nobody is on it yet");
+
+        call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            1,
+            vec![
+                member("200000000000099", true),
+                member("200000000000001", true),
+                member("200000000000002", false),
+            ],
+        ))));
+        assert_eq!(
+            call.group_people().unwrap(),
+            ["200000000000099@lid", "200000000000001@lid"],
+            "the member on the call and our own entry, not the one only asked"
+        );
+
+        call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            2,
+            vec![
+                member("200000000000099", true),
+                member("200000000000001", true),
+                member("200000000000002", true),
+            ],
+        ))));
+        assert_eq!(
+            call.group_people().unwrap().len(),
+            3,
+            "the second member joined too"
+        );
+
+        // The same member, now named by their phone number as well: one person, not two.
+        let mut with_number = member("200000000000001", true);
+        with_number.pn = Some("15550001111@s.whatsapp.net".parse().unwrap());
+        call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            3,
+            vec![
+                member("200000000000099", true),
+                with_number,
+                member("200000000000002", true),
+            ],
+        ))));
+        assert_eq!(
+            call.group_people().unwrap().len(),
+            3,
+            "a second id for one person is one person"
+        );
+
+        // One of them leaves before the call ends: who was on the call does not shrink.
+        call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            4,
+            vec![
+                member("200000000000099", true),
+                member("200000000000001", true),
+            ],
+        ))));
+        assert_eq!(
+            call.group_people().unwrap().len(),
+            3,
+            "a member who left was still on the call"
+        );
+    }
+
     /// The call service refusing a group call we started fails it as a call that never came up,
     /// and an answer arriving after a hang-up changes nothing.
     #[test]
@@ -4930,6 +5368,14 @@ mod tests {
             GroupRefusal::of(&unreadable(), Some(false)).detail,
             "call service response failed: missing group-call integer attribute"
         );
+    }
+
+    #[test]
+    fn only_a_call_still_ringing_can_be_answered() {
+        let call = Call::ringing(GROUP.to_owned(), Box::new(group_offer(Vec::new())), false);
+        assert!(call.answerable(), "an offer nobody picked up yet");
+        // Answering spends the offer, so a second Accept finds nothing to answer.
+        assert!(!Call::test_answered(PEER).answerable());
     }
 
     #[test]
@@ -5164,6 +5610,34 @@ mod tests {
             Some(started),
             "an answered call keeps its start"
         );
+    }
+
+    #[test]
+    fn a_ring_that_outlives_any_offer_ends_as_a_missed_call() {
+        let mut call = dialing();
+        call.direction = CallDirection::Incoming;
+        call.phase = CallPhase::Incoming;
+        let rang = call.rang;
+        assert!(
+            !call.ring_lapsed(rang + RING_LIMIT),
+            "still within the ring"
+        );
+        assert!(
+            call.ring_lapsed(rang + RING_LIMIT + Duration::from_secs(1)),
+            "rang past any offer"
+        );
+
+        let update = call.lapse_ring().expect("the lapsed ring ends");
+        assert_eq!(update.phase, CallPhase::Failed);
+        assert_eq!(update.outcome, Some(CallOutcome::Missed));
+        assert!(
+            call.lapse_ring().is_none(),
+            "an ended call does not end twice"
+        );
+
+        // Only a call ringing here lapses: one we placed or one that is up runs as long as it runs.
+        let placed = dialing();
+        assert!(!placed.ring_lapsed(placed.rang + RING_LIMIT * 10));
     }
 
     #[test]

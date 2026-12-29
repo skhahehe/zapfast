@@ -73,7 +73,8 @@
               ZAPFAST_TEST_RTL_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
             }
             // pkgs.lib.optionalAttrs isLinux {
-              # The GUI dlopens its Wayland, X11 and GL libraries at run time.
+              # The GUI dlopens its Wayland, X11, GL and D-Bus libraries at run
+              # time.
               LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
                 with pkgs;
                 [
@@ -84,6 +85,7 @@
                   libxcursor
                   libxi
                   libxrandr
+                  dbus
                 ]
               );
             }
@@ -108,6 +110,9 @@
             libxcursor
             libxi
             libxrandr
+            # rfd's XDG desktop portal backend dlopens libdbus-1.so for file
+            # pickers. Without it they fall back to zenity and fail.
+            dbus
           ];
           zapfast = rustPlatform.buildRustPackage rec {
             pname = "zapfast";
@@ -150,7 +155,17 @@
                 libx11
               ]
             );
+            # reqwest 0.13's verifier loads the system's CA certificates when a
+            # client is built, and the build sandbox has none, so the updater's
+            # test needs cacert's (its setup hook sets SSL_CERT_FILE).
+            nativeCheckInputs = [ pkgs.cacert ];
             ZAPFAST_TEST_RTL_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
+
+            # Newer nixpkgs' cargoSetupHook (NixOS/nixpkgs#537108) sets
+            # OPENSSL_NO_VENDOR and LIBSQLITE3_SYS_USE_PKG_CONFIG, which would
+            # make rusqlite look for a system SQLCipher and OpenSSL instead of
+            # building its bundled SQLCipher with vendored OpenSSL.
+            dontCargoUseSystemLibs = true;
 
             # The vendored OpenSSL (through rusqlite's bundled SQLCipher) embeds
             # its build line, compiler path included, in the binary. The app
@@ -160,7 +175,8 @@
             disallowedReferences = pkgs.lib.optionals isLinux [ pkgs.stdenv.cc ];
 
             postFixup =
-              # The GUI dlopens its Wayland, X11 and GL libraries at run time.
+              # The GUI dlopens its Wayland, X11, GL and D-Bus libraries at run
+              # time.
               pkgs.lib.optionalString isLinux ''
                 find $out/bin -type f -exec remove-references-to -t ${pkgs.stdenv.cc} {} +
                 wrapProgram $out/bin/zapfast \
@@ -218,6 +234,11 @@
           inherit zapfast;
         }
       );
+
+      homeManagerModules = {
+        default = self.homeManagerModules.zapfast;
+        zapfast = import ./nix/home-manager.nix self;
+      };
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
     };

@@ -6,6 +6,10 @@ use zapfast::{app, backend, paths, settings, single_instance};
 
 use clap::Parser;
 
+// Its Windows-only part needs Win32; the event rewrite is tested everywhere.
+#[cfg(any(windows, test))]
+mod windows_input;
+
 /// A fast, native WhatsApp client.
 #[derive(Debug, Parser)]
 #[command(name = "zapfast", version, about)]
@@ -40,8 +44,11 @@ struct Cli {
     #[arg(long, requires = "demo_tour", value_name = "PATH")]
     demo_tour_events: Option<std::path::PathBuf>,
 
-    /// Which tour to play: `launch` (41 seconds) or `whats-new` (what 0.16
-    /// added, 86 seconds).
+    /// Which tour to play: `launch` (41 seconds), `whats-new` (what 0.16
+    /// added, 86 seconds), `calls` (39 seconds; `ZAPFAST_DEMO_CALL_FEEDS`
+    /// puts video clips in its call tiles) or `whats-new-21` (what 0.21
+    /// added, 49 seconds). `ZAPFAST_DEMO_FONT=inter` draws any tour in the
+    /// bundled Inter.
     #[cfg(feature = "demo")]
     #[arg(
         long,
@@ -80,7 +87,7 @@ struct Cli {
     demo_titlebar: bool,
 
     /// Demo view: `chat`, `phone-menu`, `empty`, `settings`, `login`,
-    /// `pair`, `shortcuts`, `about`, `info`, `mention`, `light`, or a comma-separated
+    /// `pair`, `shortcuts`, `about`, `info`, `mention`, `voice-presence`, `light`, or a comma-separated
     /// mix such as `chat,light`.
     #[cfg(feature = "demo")]
     #[arg(long)]
@@ -336,7 +343,20 @@ fn run() -> eframe::Result<()> {
         name: "ZapFast".into(),
         icon: Some("zapfast".into()),
     });
-    let settings = settings::Settings::load(&dirs.settings_file());
+    let (mut settings, settings_loaded) = settings::Settings::load_checked(&dirs.settings_file());
+    // Before anything imports a sound: follow a moved state folder and delete
+    // the copies no setting names. Files of the person's own, saved by
+    // releases before these copies, are copied later, off this path. A
+    // settings file that is missing or failed to load may still name copies
+    // somewhere: keep them.
+    if !demo
+        && settings_loaded
+        && zapfast::sounds::tidy(&mut settings, &dirs.state)
+        && let Err(error) = settings.save(&dirs.settings_file())
+    {
+        log::warn!("could not save the notification sounds' copies: {error}");
+    }
+    zapfast::util::prepare_phone_formats();
     // The drawn title bar (Windows and Linux): GNOME's button layout and
     // icons, read once, and the choice every window is made with.
     fastframe_titlebar::init();
@@ -351,11 +371,10 @@ fn run() -> eframe::Result<()> {
     {
         log::warn!("could not set the Dock icon: {error}");
     }
-    let demo_persistence = demo.then(|| dirs.state.join("window.ron"));
 
     #[allow(unused_mut)]
     let mut app = if demo {
-        app::App::headless(dirs, settings).0
+        demo_app(&waker, dirs, settings)
     } else {
         app::App::new(&waker, dirs, settings, app::AppOptions { tray: true })
             .map_err(|error| eframe::Error::AppCreation(error.into()))?
@@ -367,11 +386,19 @@ fn run() -> eframe::Result<()> {
         app.toast_error(error);
     }
     if let Some(guard) = &instance {
+        if let Some(error) = guard.legacy_unavailable() {
+            log::info!("not answering launches from 0.15 and earlier: {error}");
+        }
         app.set_remote_control(guard);
     }
     // The first launch owns the slot, so no verb reached a running copy and
     // the chat is opened here. The app drains its queue after the frame.
     if let Some(request) = &target {
+        // Following the link is the reader asking, so its first history load
+        // may wake the phone even with Fetch older history off (#842).
+        app.actions.push(zapfast::model::Action::IntendChatHistory(
+            request.chat.clone(),
+        ));
         app.actions.push(zapfast::model::Action::StartChat {
             name: request.display_name(),
             id: request.chat.clone(),
@@ -402,6 +429,7 @@ fn run() -> eframe::Result<()> {
         path,
         due: std::time::Instant::now() + std::time::Duration::from_millis(cli.demo_shot_delay),
         asked: false,
+        image: Default::default(),
     });
     #[cfg(feature = "demo")]
     let demo_hover = cli.demo_hover.as_deref().and_then(|value| {
@@ -409,10 +437,7 @@ fn run() -> eframe::Result<()> {
         Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
     });
     #[cfg(feature = "demo")]
-    let demo_phone_menu = cli
-        .demo_page
-        .as_deref()
-        .is_some_and(|page| page.split(',').any(|part| part.trim() == "phone-menu"));
+    let demo_popup = cli.demo_page.as_deref().and_then(zapfast::demo::page_popup);
     let mut update_receipt = launch.receipt;
     // The link, archive, and tray outlive windows. The shell recreates a
     // window when the tray, a notification, or another launch requests one;
@@ -427,7 +452,6 @@ fn run() -> eframe::Result<()> {
     );
     fastframe_shell::Shell::new(app, &waker)
         .start_hidden(start_hidden)
-        .idle(fastframe_tray::idle)
         .run(|lease| {
             let receipt = update_receipt.take();
             // The latest geometry lives in the app waiting in the shell, so
@@ -438,12 +462,12 @@ fn run() -> eframe::Result<()> {
             // later.
             let transparent = lease.peek(|app: &app::App| {
                 zapfast::backdrop::transparent_window(
-                    app.settings.theme == zapfast::settings::ThemeChoice::Messages,
+                    app.palette.vibrant(),
                     app.palette.window.a() < 255,
                 )
             });
             zapfast::backdrop::set_window_transparent(transparent);
-            let geometry = if demo_persistence.is_some() {
+            let geometry = if demo {
                 fastframe_shell::window::Geometry::default()
             } else {
                 lease.peek(|app: &app::App| app.settings.window_geometry())
@@ -464,17 +488,38 @@ fn run() -> eframe::Result<()> {
                         }),
                 )
             });
+            // A window made for a clicked notification activates itself with
+            // the token the click brought, which ends GNOME's busy cursor
+            // (#1072). Taken everywhere, so a token never waits for a later
+            // window; only Linux has any.
+            let activation = lease.peek(app::App::take_window_activation);
+            #[cfg(target_os = "linux")]
+            if let Some(token) = activation {
+                zapfast::notify::hand_to_next_window(token);
+            }
+            #[cfg(not(target_os = "linux"))]
+            drop(activation);
             eframe::run_native(
                 "ZapFast",
-                native_options(demo_persistence.clone(), geometry, transparent),
+                native_options(demo, geometry, transparent),
                 Box::new(move |cc| {
                     let mut app = lease.take(&cc.egui_ctx);
                     app.attach(&cc.egui_ctx);
+                    #[cfg(target_os = "linux")]
+                    app.attach_clipboard(
+                        raw_window_handle::HasDisplayHandle::display_handle(cc)
+                            .ok()
+                            .map(|display| display.as_raw()),
+                    );
                     // Registered here rather than in `attach`, which headless
                     // tests call too: they must never start a browser.
                     #[cfg(all(unix, not(target_os = "macos")))]
+                    let links = zapfast::opener::Links::default();
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    cc.egui_ctx.add_plugin(links.plugin());
+                    #[cfg(target_os = "windows")]
                     cc.egui_ctx
-                        .add_plugin(zapfast::opener::DetachedLinks::default());
+                        .add_plugin(zapfast::opener::SystemLinks::default());
                     #[cfg(feature = "demo")]
                     if cli.demo_macos {
                         zapfast::theme::preview_macos(&cc.egui_ctx);
@@ -482,6 +527,8 @@ fn run() -> eframe::Result<()> {
                     Ok(Box::new(Shell {
                         app,
                         window_recovery_checked: false,
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        links,
                         stalls: Default::default(),
                         transparent,
                         update_receipt: receipt,
@@ -492,7 +539,7 @@ fn run() -> eframe::Result<()> {
                         #[cfg(feature = "demo")]
                         hover: demo_hover,
                         #[cfg(feature = "demo")]
-                        open_phone_menu: demo_phone_menu,
+                        open_popup: demo_popup,
                         #[cfg(feature = "demo")]
                         tour,
                     }))
@@ -514,23 +561,48 @@ fn is_graphics_failure(error: &eframe::Error) -> bool {
     )
 }
 
-/// The text of the dialog shown when ZapFast cannot start, kept apart from
-/// the dialog so it is tested on every platform.
+// Only the two functions below read the interface's catalogs, and only
+// where they are compiled: elsewhere the import would be unused.
 #[cfg(any(windows, test))]
-fn startup_failure_text(graphics: bool, details: &str, log: &std::path::Path) -> String {
+use zapfast::i18n;
+
+/// The language the startup dialog speaks: the interface language saved in
+/// the settings, else the system's.
+#[cfg(any(windows, test))]
+fn startup_failure_locale(settings_file: &std::path::Path) -> i18n::Locale {
+    i18n::resolve(settings::Settings::load(settings_file).interface_language)
+}
+
+/// The text of the dialog shown when ZapFast cannot start, kept apart from
+/// the dialog so it is tested on every platform. It is said in `locale`.
+#[cfg(any(windows, test))]
+fn startup_failure_text(
+    locale: i18n::Locale,
+    graphics: bool,
+    details: &str,
+    log: &std::path::Path,
+) -> String {
     let summary = if graphics {
-        "ZapFast could not start because the graphics driver does not offer \
-         OpenGL 2.1 or newer, which ZapFast needs to draw its window.\n\n\
-         Install the current driver from the maker of the graphics chip \
-         (Intel, AMD or NVIDIA). The Microsoft Basic Display Adapter, some \
-         virtual machines and some remote desktop sessions offer no usable \
-         OpenGL."
+        i18n::gettext(
+            locale,
+            "ZapFast could not start because the graphics driver does not offer OpenGL 2.1 or newer, which ZapFast needs to draw its window.\n\nInstall the current driver from the maker of the graphics chip (Intel, AMD or NVIDIA). The Microsoft Basic Display Adapter, some virtual machines and some remote desktop sessions offer no usable OpenGL.",
+        )
+        .into_owned()
     } else {
-        "ZapFast could not start."
+        i18n::gettext(locale, "ZapFast could not start.").into_owned()
     };
-    format!(
-        "{summary}\n\nDetails: {details}\n\nThe log may say more: {}",
-        log.display()
+    // Filled in one pass: the error's own words and the log's path go in as
+    // they are, even when they read like a placeholder of the text.
+    zapfast::a11y::fill(
+        &i18n::gettext(
+            locale,
+            "{summary}\n\nDetails: {details}\n\nThe log may say more: {log}",
+        ),
+        &[
+            ("summary", &summary),
+            ("log", &log.display().to_string()),
+            ("details", details),
+        ],
     )
 }
 
@@ -543,10 +615,12 @@ fn startup_failure_dialog(error: &eframe::Error) {
     };
     use windows::core::PCWSTR;
 
+    let dirs = paths::AppDirs::discover();
     let text = startup_failure_text(
+        startup_failure_locale(&dirs.settings_file()),
         is_graphics_failure(error),
         &error.to_string(),
-        &paths::AppDirs::discover().log_file(),
+        &dirs.log_file(),
     );
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (text, caption) = (wide(&text), wide("ZapFast"));
@@ -591,6 +665,26 @@ fn demo_size_arg() -> Option<[f32; 2]> {
     Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
 }
 
+/// The offline app of a demo run, repainting through the shell's waker.
+#[cfg(feature = "demo")]
+fn demo_app(
+    waker: &backend::Waker,
+    dirs: paths::AppDirs,
+    settings: settings::Settings,
+) -> app::App {
+    app::App::demo(waker, dirs, settings)
+}
+
+/// Without the `demo` feature no run is a demo.
+#[cfg(not(feature = "demo"))]
+fn demo_app(
+    _waker: &backend::Waker,
+    dirs: paths::AppDirs,
+    settings: settings::Settings,
+) -> app::App {
+    app::App::headless(dirs, settings).0
+}
+
 /// The tour `--demo-tour-script` names; clap has already checked the name.
 #[cfg(feature = "demo")]
 fn tour_script(name: &str) -> zapfast::demo::tour::Script {
@@ -598,12 +692,11 @@ fn tour_script(name: &str) -> zapfast::demo::tour::Script {
 }
 
 fn native_options(
-    demo_persistence: Option<std::path::PathBuf>,
+    demo: bool,
     geometry: fastframe_shell::window::Geometry,
     transparent: bool,
 ) -> eframe::NativeOptions {
     let default_size = demo_size_arg().unwrap_or([1180.0, 780.0]);
-    let demo = demo_persistence.is_some();
     let viewport = egui::ViewportBuilder::default()
         .with_title(if demo { "ZapFast Demo" } else { "ZapFast" })
         .with_app_id(if demo {
@@ -635,14 +728,14 @@ fn native_options(
         // Windows and Linux: no frame when ZapFast draws its own title bar.
         // Fixed for the window's life; a new choice replaces the window.
         .with_decorations(!fastframe_titlebar::enabled());
+    // ZapFast keeps no eframe storage of its own (the `persistence` feature is
+    // off). eframe loaded the window it had saved at every start, whatever the
+    // settings remembered, so the window opened where a release before 0.20
+    // left it (#874), and egui's memory brought back a zoom that scaled that
+    // geometry a second time. The settings hold the window, in logical pixels,
+    // and the zoom.
     eframe::NativeOptions {
         viewport,
-        persistence_path: demo_persistence,
-        // The settings remember the window (fastframe_shell::window::Geometry),
-        // in logical pixels. eframe's own copy is in points at the zoom of the
-        // time, and opened smaller at every launch with the interface zoomed,
-        // since its zoom comes back only once the window exists.
-        persist_window: false,
         ..Default::default()
     }
 }
@@ -652,6 +745,9 @@ fn native_options(
 struct Shell {
     /// Whether this window's first frame checked that a monitor shows it.
     window_recovery_checked: bool,
+    /// Opens this window's links with an activation token.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    links: zapfast::opener::Links,
     /// Logs an update that froze the window for a moment.
     stalls: fastframe_shell::StallWatch,
     /// Whether this window was made transparent, for the Messages theme.
@@ -668,7 +764,7 @@ struct Shell {
     #[cfg(feature = "demo")]
     hover: Option<egui::Pos2>,
     #[cfg(feature = "demo")]
-    open_phone_menu: bool,
+    open_popup: Option<egui::Id>,
 }
 
 /// Pending screenshot request.
@@ -678,31 +774,45 @@ struct Shot {
     path: std::path::PathBuf,
     due: std::time::Instant,
     asked: bool,
+    /// The picture, once the window has drawn it.
+    image: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 #[cfg(feature = "demo")]
 impl Shell {
+    fn demo_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(tour) = &mut self.tour {
+            tour.input(&mut self.app, ctx, input);
+        }
+        // Moves the pointer only while it is elsewhere: each move restarts
+        // egui's tooltip delay, so a fake pointer that kept moving in place
+        // would never show one.
+        if let Some(pos) = self.hover
+            && ctx.input(|input| input.pointer.latest_pos()) != Some(pos)
+        {
+            input.events.push(egui::Event::PointerMoved(pos));
+        }
+    }
+
     fn drive_shot(&mut self, ctx: &egui::Context) {
         let Some(shot) = self.shot.as_mut() else {
             return;
         };
         ctx.request_repaint();
         if !shot.asked && std::time::Instant::now() >= shot.due {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            let taken = std::sync::Arc::clone(&shot.image);
+            ctx.request_screenshot(move |image| {
+                *taken.lock().unwrap_or_else(|p| p.into_inner()) = Some(image);
+            });
             shot.asked = true;
         }
-        let image = ctx.input(|input| {
-            input.events.iter().find_map(|event| match event {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
+        let image = shot.image.lock().unwrap_or_else(|p| p.into_inner()).take();
         let Some(image) = image else {
             return;
         };
-        let [width, height] = [image.size[0] as u32, image.size[1] as u32];
+        let [width, height] = image.resolution().map(|side| side as u32);
         let pixels: Vec<u8> = image
-            .pixels
+            .pixels()
             .iter()
             .flat_map(|pixel| pixel.to_srgba_unmultiplied())
             .collect();
@@ -729,26 +839,12 @@ impl eframe::App for Shell {
         }
     }
 
-    #[cfg(feature = "demo")]
-    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if let Some(tour) = &mut self.tour {
-            tour.input(&mut self.app, ctx, input);
-        }
-        // Moves the pointer only while it is elsewhere: each move restarts
-        // egui's tooltip delay, so a fake pointer that kept moving in place
-        // would never show one.
-        if let Some(pos) = self.hover
-            && ctx.input(|input| input.pointer.latest_pos()) != Some(pos)
-        {
-            input.events.push(egui::Event::PointerMoved(pos));
-        }
-    }
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, _input: &mut egui::RawInput) {
+        #[cfg(windows)]
+        windows_input::restore_at(_input);
 
-    /// Does not persist egui interaction state across windows. The zoom and
-    /// the window's geometry live in the settings: egui's memory would bring
-    /// back a zoom that scales the remembered geometry a second time.
-    fn persist_egui_memory(&self) -> bool {
-        false
+        #[cfg(feature = "demo")]
+        self.demo_input(_ctx, _input);
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -769,6 +865,21 @@ impl eframe::App for Shell {
     }
 }
 
+/// Where the pointer is over the window's content, in egui points. winit
+/// reports no pointer moves while files are dragged over a window on Windows.
+#[cfg(windows)]
+fn windows_drop_pointer(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: GetCursorPos only writes the POINT it is given.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
+    let inner = ctx.input(|input| input.viewport().inner_rect)?;
+    let ppp = ctx.pixels_per_point();
+    Some(egui::pos2(
+        point.x as f32 / ppp - inner.min.x,
+        point.y as f32 / ppp - inner.min.y,
+    ))
+}
+
 impl Shell {
     fn window_logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if !std::mem::replace(&mut self.window_recovery_checked, true) {
@@ -780,7 +891,32 @@ impl Shell {
             tour.drive(app, ctx);
         }
         app.background_frame(ctx);
+        let hovering = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            app.drop_pointer = hovering
+                .then(|| zapfast::macos::pointer_in_window(frame, ctx))
+                .flatten();
+        }
+        // No event says that the files moved there, so it is asked again.
+        #[cfg(any(windows, target_os = "macos"))]
+        if hovering {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        // winit moves the cursor with a file drag on Wayland and X11.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            app.drop_pointer = hovering
+                .then(|| ctx.input(|input| input.pointer.hover_pos()))
+                .flatten();
+        }
+        #[cfg(windows)]
+        {
+            app.drop_pointer = hovering.then(|| windows_drop_pointer(ctx)).flatten();
+        }
         app.window_logic(ctx);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.links.drive(ctx, frame);
         if let Some(error) = zapfast::file_drag::take_failure(ctx) {
             app.finish_attachment_drag(ctx, Err(error));
         }
@@ -794,6 +930,13 @@ impl Shell {
             app.finish_attachment_drag(ctx, result);
         }
         #[cfg(target_os = "windows")]
+        if std::mem::take(&mut app.raise_window) && !raise_window(frame) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        #[cfg(target_os = "windows")]
+        restore_focus(frame);
+        #[cfg(target_os = "windows")]
         if let (Some(window), Some(count)) = (frame.winit_window(), app.taskbar_badge_count())
             && let Some(at) = self.taskbar.show(
                 window,
@@ -805,8 +948,11 @@ impl Shell {
         }
         // The chat header is 60 points and zooms; the linking screen keeps
         // AppKit's own 28-point strip.
-        let title_bar = if app.is_linked() && !app.app_lock.is_locked() {
-            zapfast::theme::TOP_BAR_HEIGHT
+        // Over the rail alone the lights have a 32-point strip of their own.
+        let title_bar = if zapfast::ui::macos_title_strip(app, ctx) {
+            zapfast::ui::title_strip_height(ctx)
+        } else if app.is_linked() && !app.app_lock.is_locked() {
+            zapfast::ui::appkit_bar_height(zapfast::theme::TOP_BAR_HEIGHT, ctx.zoom_factor())
         } else {
             28.0 / ctx.zoom_factor()
         };
@@ -830,10 +976,12 @@ impl Shell {
     fn window_ui(&mut self, ui: &mut egui::Ui) {
         let app = &mut *self.app;
         #[cfg(feature = "demo")]
-        if std::mem::take(&mut self.open_phone_menu) {
-            egui::Popup::open_id(ui.ctx(), zapfast::demo::phone_menu_popup_id());
+        if let Some(popup) = self.open_popup.take() {
+            egui::Popup::open_id(ui.ctx(), popup);
         }
         app.frame_ui(ui);
+        #[cfg(target_os = "macos")]
+        app.match_window_transparency(ui.ctx(), self.transparent);
         let startups: Vec<_> = app
             .accounts
             .iter_mut()
@@ -861,6 +1009,52 @@ impl Shell {
             // itself, since there is no backend to answer them.
             None => zapfast::demo::tour::respond(app),
         }
+    }
+}
+
+/// Restores and raises the window through Win32. winit's own focus presses
+/// and releases a synthetic Alt first, which other apps' global hotkeys see
+/// as Right Alt. A tray click or another launch lets this process come
+/// forward; returns whether the window is now in front, so the caller can
+/// fall back to winit's focus when Windows refuses.
+#[cfg(target_os = "windows")]
+fn raise_window(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+
+    let Ok(handle) = frame.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    // SAFETY: a live top-level window of this process, on its own thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        GetForegroundWindow() == hwnd
+    }
+}
+
+/// Gives a visible window back the keyboard focus it lost while opening.
+#[cfg(target_os = "windows")]
+fn restore_focus(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let visible = frame
+        .winit_window()
+        .is_some_and(|window| window.is_visible() == Some(true));
+    if visible
+        && let Ok(handle) = frame.window_handle()
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        windows_input::restore_focus(handle.hwnd.get());
     }
 }
 
@@ -1082,10 +1276,15 @@ mod tests {
 mod startup_failure_tests {
     use super::*;
 
+    // English whatever the machine's language: no catalog stands between
+    // the words and these assertions.
+    const ENGLISH: i18n::Locale = i18n::Locale::English;
+
     #[test]
     fn a_graphics_failure_names_the_driver_requirement_and_the_details() {
         let log = std::path::Path::new("C:/zapfast/zapfast.log");
         let text = startup_failure_text(
+            ENGLISH,
             true,
             "glutin error: extension to create ES context with wgl is not present",
             log,
@@ -1099,6 +1298,7 @@ mod startup_failure_tests {
     #[test]
     fn any_other_failure_shows_its_details_without_blaming_the_driver() {
         let text = startup_failure_text(
+            ENGLISH,
             false,
             "The directory is not writable",
             std::path::Path::new("zapfast.log"),
@@ -1106,6 +1306,49 @@ mod startup_failure_tests {
         assert!(text.starts_with("ZapFast could not start."));
         assert!(!text.contains("OpenGL"));
         assert!(text.contains("The directory is not writable"));
+    }
+
+    /// The error's own words are shown as they came, even when they read
+    /// like a placeholder of the text around them.
+    #[test]
+    fn the_details_are_not_read_as_placeholders() {
+        let text = startup_failure_text(
+            ENGLISH,
+            false,
+            "could not read {log}",
+            std::path::Path::new("zapfast.log"),
+        );
+        assert!(text.contains("Details: could not read {log}"));
+        assert_eq!(text.matches("zapfast.log").count(), 1);
+    }
+
+    /// The log's path is shown as it came too, even when a folder of it
+    /// reads like a placeholder of the text around it.
+    #[test]
+    fn the_log_path_is_not_read_as_placeholders() {
+        let text = startup_failure_text(
+            ENGLISH,
+            false,
+            "The directory is not writable",
+            std::path::Path::new("C:/Users/{details}/zapfast.log"),
+        );
+        assert!(
+            text.contains("The log may say more: C:/Users/{details}/zapfast.log"),
+            "{text}"
+        );
+        assert_eq!(text.matches("The directory is not writable").count(), 1);
+    }
+
+    /// The dialog speaks the interface language chosen in the settings, and
+    /// the system's when none was chosen or the settings cannot be read.
+    #[test]
+    fn the_dialog_speaks_the_saved_interface_language() {
+        let directory = tempfile::tempdir().unwrap();
+        let chosen = directory.path().join("chosen.json");
+        std::fs::write(&chosen, r#"{"interface_language": "de"}"#).unwrap();
+        assert_eq!(startup_failure_locale(&chosen), i18n::Locale::German);
+        let missing = directory.path().join("missing.json");
+        assert_eq!(startup_failure_locale(&missing), i18n::resolve(None));
     }
 }
 
@@ -1211,5 +1454,27 @@ mod log_filter_tests {
             log::Level::Warn,
             "arboard::platform::linux"
         ));
+    }
+}
+
+#[cfg(test)]
+mod eframe_storage_tests {
+    /// ZapFast builds no eframe storage, so nothing eframe saved for it is
+    /// read at start (#874) and the window comes from the settings alone.
+    /// eframe's `persistence` feature is what brings `ron` in, through any
+    /// crate that asks for it, so its absence from eframe's own dependencies
+    /// in the lock file is the proof that the feature is off.
+    #[test]
+    fn eframe_keeps_no_storage_of_its_own() {
+        let lock = include_str!("../Cargo.lock");
+        // By line: a Windows checkout ends them with CRLF.
+        let package = lock
+            .split("[[package]]")
+            .find(|package| package.lines().any(|line| line == "name = \"eframe\""))
+            .expect("eframe is a dependency");
+        assert!(
+            !package.contains("\"ron\""),
+            "eframe has the persistence feature back, and reads the window a release before 0.20 saved (#874)"
+        );
     }
 }

@@ -36,7 +36,7 @@ pub struct Look {
     /// Whether the doodles are drawn over the colour.
     pub doodles: bool,
     /// A decoded image of the reader's, which wins over colour and doodles.
-    pub image: Option<(u64, Arc<ColorImage>)>,
+    pub image: Option<Ready>,
 }
 
 /// Paint the wallpaper over the conversation panel.
@@ -53,9 +53,12 @@ pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
 
     match &look.image {
         Some(image) => {
-            let texture = image_texture(ui.ctx(), image);
-            let uv = cover_uv(texture.size_vec2(), rect.size());
-            painter.image(texture.id(), rect, uv, Color32::WHITE);
+            // Without a texture the image is being decoded again for this
+            // window: the colour stands in for a moment.
+            if let Some(texture) = image_texture(ui.ctx(), image) {
+                let uv = cover_uv(texture.resolution_vec2(), rect.size());
+                painter.image(texture.id(), rect, uv, Color32::WHITE);
+            }
             return;
         }
         None => forget_image(ui.ctx()),
@@ -69,7 +72,7 @@ pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
         return;
     };
 
-    let tile = texture.size_vec2();
+    let tile = texture.resolution_vec2();
     if tile.x <= 0.0 || tile.y <= 0.0 {
         return;
     }
@@ -94,10 +97,19 @@ pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
     }
 }
 
+/// How far a doodle line's luma stands below a light background, as in
+/// WhatsApp Web's default light wallpaper: its beige doodle tile (ink
+/// rgb(156, 105, 72)) at opacity 0.1 over #F5F1EB.
+const DARK_INK_STEP: f32 = 12.8;
+/// How far a doodle line's luma stands above a dark background, as in
+/// WhatsApp Web's default dark wallpaper: its white doodle tile at opacity
+/// 0.06 over #161717.
+const LIGHT_INK_STEP: f32 = 14.0;
+
 /// The doodles' tint over `background`: whichever of near-black or white
 /// stands further from it, as opaque as it takes to differ from the
-/// background by a fixed step. Any theme colour then shows the doodles about
-/// as faintly as WhatsApp's own colours do, mid-tones included.
+/// background by WhatsApp's own step. Any theme colour then shows the doodles
+/// as faintly as WhatsApp's default wallpapers do, mid-tones included.
 pub fn doodle_ink(background: Color32) -> Color32 {
     const DARK_INK: u8 = 30;
     const LIGHT_INK: u8 = 255;
@@ -105,13 +117,23 @@ pub fn doodle_ink(background: Color32) -> Color32 {
         + 0.7152 * f32::from(background.g())
         + 0.0722 * f32::from(background.b());
     let (ink, step) = if luma - f32::from(DARK_INK) > f32::from(LIGHT_INK) - luma {
-        (DARK_INK, 23.2)
+        (DARK_INK, -DARK_INK_STEP)
     } else {
-        (LIGHT_INK, 38.0)
+        (LIGHT_INK, LIGHT_INK_STEP)
     };
-    let distance = (luma - f32::from(ink)).abs().max(1.0);
-    let alpha = (step / distance).clamp(0.1, 0.4);
-    Color32::from_rgba_unmultiplied(ink, ink, ink, (alpha * 255.0).round() as u8)
+    // The ink chosen is always the further one, at least half of 225 away,
+    // so the alpha stays under a tenth.
+    let ideal = step / (f32::from(ink) - luma) * 255.0;
+    // egui stores and blends the tint premultiplied, rounded to a byte, so a
+    // step this small is kept by whichever neighbouring alpha draws closer.
+    let tint = |alpha: f32| Color32::from_rgba_unmultiplied(ink, ink, ink, alpha as u8);
+    let drawn = |tint: Color32| f32::from(tint.r()) - f32::from(tint.a()) / 255.0 * luma;
+    let (lower, upper) = (tint(ideal.floor()), tint(ideal.ceil()));
+    if (drawn(lower) - step).abs() <= (drawn(upper) - step).abs() {
+        lower
+    } else {
+        upper
+    }
 }
 
 /// The part of an image of `image` size that covers `area` while keeping its
@@ -135,33 +157,48 @@ pub fn cover_uv(image: Vec2, area: Vec2) -> Rect {
 }
 
 fn image_texture_id() -> egui::Id {
-    egui::Id::new("chat-wallpaper-image")
+    egui::Id::unique("chat-wallpaper-image")
 }
 
-/// The custom image's texture, uploaded once per image and window.
-fn image_texture(
-    ctx: &egui::Context,
-    (generation, image): &(u64, Arc<ColorImage>),
-) -> TextureHandle {
+/// The custom image's texture, uploaded once per image and window. The
+/// upload takes the decoded pixels, so no copy stays in memory beside the
+/// texture; a window that finds them gone asks for another decode and has
+/// none until it lands.
+fn image_texture(ctx: &egui::Context, ready: &Ready) -> Option<TextureHandle> {
     let cached = ctx.data(|data| data.get_temp::<ImageTexture>(image_texture_id()));
-    if let Some(cached) = cached.filter(|cached| cached.generation == *generation) {
-        return cached.texture;
+    if let Some(cached) = cached.filter(|cached| cached.generation == ready.generation) {
+        return Some(cached.texture);
     }
+    let image = {
+        let mut shared = ready.shared.lock().unwrap_or_else(|p| p.into_inner());
+        if shared.generation != ready.generation {
+            return None;
+        }
+        match shared.image.take() {
+            Some(image) => image,
+            None => {
+                if !std::mem::replace(&mut shared.wanted, true) {
+                    ctx.request_repaint();
+                }
+                return None;
+            }
+        }
+    };
     let options = TextureOptions {
         mipmap_mode: Some(egui::TextureFilter::Linear),
         ..TextureOptions::LINEAR
     };
-    let texture = ctx.load_texture("chat-wallpaper-image", Arc::clone(image), options);
+    let texture = ctx.load_texture("chat-wallpaper-image", image, options);
     ctx.data_mut(|data| {
         data.insert_temp(
             image_texture_id(),
             ImageTexture {
-                generation: *generation,
+                generation: ready.generation,
                 texture: texture.clone(),
             },
         );
     });
-    texture
+    Some(texture)
 }
 
 /// Drops the custom image's texture, which frees it once nothing draws it.
@@ -180,7 +217,7 @@ pub(crate) fn texture_ids(ctx: &egui::Context) -> (Option<egui::TextureId>, egui
 
 fn texture(ctx: &egui::Context) -> Option<TextureHandle> {
     let cache = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Cache>(egui::Id::new("chat-wallpaper"))
+        data.get_temp_mut_or_default::<Cache>(egui::Id::unique("chat-wallpaper"))
             .clone()
     });
     let mut cached = cache
@@ -229,6 +266,9 @@ fn rasterize() -> Option<ColorImage> {
 /// The wallpaper image named in the settings, decoded off the interface
 /// thread. A file that is missing or cannot be decoded leaves the colour in
 /// place and is not tried again until the setting changes.
+///
+/// The decoded pixels only wait here for a window to upload them, and go
+/// with the upload: a window opened later has the file decoded again.
 #[derive(Default)]
 pub struct CustomImage {
     /// The file last asked for.
@@ -236,18 +276,45 @@ pub struct CustomImage {
     /// Bumped for every new file, so a window's texture of an earlier one is
     /// replaced even when the copy kept its name.
     generation: u64,
-    image: Option<Arc<ColorImage>>,
+    /// Whether the file decoded, so the conversation draws it.
+    decoded: bool,
+    shared: Arc<Mutex<Shared>>,
     pending: Option<mpsc::Receiver<Result<ColorImage, String>>>,
+}
+
+/// The pixels on their way to a window's texture.
+#[derive(Default)]
+struct Shared {
+    /// The generation the pixels and the request are for.
+    generation: u64,
+    image: Option<Arc<ColorImage>>,
+    /// A window has no texture and found no pixels: decode the file again.
+    wanted: bool,
+}
+
+/// A decoded wallpaper image, for the windows to upload.
+#[derive(Clone)]
+pub struct Ready {
+    generation: u64,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl CustomImage {
     /// Follows the setting: decodes a newly named file on a thread, drops the
     /// image when the setting is cleared, and collects a finished decode.
     pub fn sync(&mut self, wanted: Option<&Path>, waker: &crate::backend::Waker) {
-        if self.path.as_deref() != wanted {
-            self.path = wanted.map(Path::to_path_buf);
-            self.generation += 1;
-            self.image = None;
+        let again =
+            self.pending.is_none() && self.decoded && std::mem::take(&mut self.lock().wanted);
+        if self.path.as_deref() != wanted || again {
+            if self.path.as_deref() != wanted {
+                self.path = wanted.map(Path::to_path_buf);
+                self.generation += 1;
+                self.decoded = false;
+                *self.lock() = Shared {
+                    generation: self.generation,
+                    ..Shared::default()
+                };
+            }
             self.pending = None;
             if let Some(path) = self.path.clone() {
                 let (sender, receiver) = mpsc::channel();
@@ -269,7 +336,12 @@ impl CustomImage {
         };
         match pending.try_recv() {
             Ok(Ok(image)) => {
-                self.image = Some(Arc::new(image));
+                let mut shared = self.lock();
+                shared.image = Some(Arc::new(image));
+                // A window that asked while this decode ran is answered by it.
+                shared.wanted = false;
+                drop(shared);
+                self.decoded = true;
                 self.pending = None;
             }
             Ok(Err(error)) => {
@@ -280,6 +352,13 @@ impl CustomImage {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 log::debug!("wallpaper image {name} is not shown: {error}");
+                // Not tried again until the setting changes, even by a window that has no
+                // texture: it draws the colour.
+                self.decoded = false;
+                *self.lock() = Shared {
+                    generation: self.generation,
+                    ..Shared::default()
+                };
                 self.pending = None;
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -293,11 +372,16 @@ impl CustomImage {
         self.path = None;
     }
 
-    /// The decoded image, if one is ready, with its generation.
-    pub fn ready(&self) -> Option<(u64, Arc<ColorImage>)> {
-        self.image
-            .as_ref()
-            .map(|image| (self.generation, Arc::clone(image)))
+    fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The decoded image, once the file has decoded.
+    pub fn ready(&self) -> Option<Ready> {
+        self.decoded.then(|| Ready {
+            generation: self.generation,
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// Shows `image` for `path` at once, for demos and layout tests.
@@ -305,7 +389,12 @@ impl CustomImage {
     pub fn show_now(&mut self, path: &Path, image: ColorImage) {
         self.path = Some(path.to_path_buf());
         self.generation += 1;
-        self.image = Some(Arc::new(image));
+        self.decoded = true;
+        *self.lock() = Shared {
+            generation: self.generation,
+            image: Some(Arc::new(image)),
+            wanted: false,
+        };
         self.pending = None;
     }
 }
@@ -398,8 +487,8 @@ mod tests {
     #[test]
     fn default_tile_keeps_its_intrinsic_dimensions() {
         let image = rasterize().expect("default wallpaper SVG renders");
-        assert_eq!(image.size, [374, 666]);
-        assert!(image.pixels.iter().any(|pixel| pixel.a() != 0));
+        assert_eq!(image.resolution(), [374, 666]);
+        assert!(image.pixels().iter().any(|pixel| pixel.a() != 0));
     }
 
     #[test]
@@ -430,39 +519,81 @@ mod tests {
         close(cover_uv(vec2(10.0, 10.0), vec2(0.0, 0.0)), full);
     }
 
+    fn luma(r: f32, g: f32, b: f32) -> f32 {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// How far a doodle line's luma moves from `background` once its tint is
+    /// drawn over it as egui draws it: premultiplied, blended in gamma space.
+    fn doodle_step(background: Color32) -> f32 {
+        let tint = doodle_ink(background);
+        let alpha = f32::from(tint.a()) / 255.0;
+        let over = |channel: u8, tint: u8| f32::from(tint) + f32::from(channel) * (1.0 - alpha);
+        let before = luma(
+            f32::from(background.r()),
+            f32::from(background.g()),
+            f32::from(background.b()),
+        );
+        let after = luma(
+            over(background.r(), tint.r()),
+            over(background.g(), tint.g()),
+            over(background.b(), tint.b()),
+        );
+        after - before
+    }
+
     #[test]
-    fn doodles_show_on_every_background() {
+    fn doodles_show_equally_faintly_on_every_background() {
         for level in 0..=255u8 {
             for background in [
                 Color32::from_rgb(level, level, level),
                 Color32::from_rgb(level, 0, 0),
                 Color32::from_rgb(0, level, level / 2),
             ] {
-                let ink = doodle_ink(background).to_srgba_unmultiplied();
-                let alpha = f32::from(ink[3]) / 255.0;
-                let over = |channel: u8, ink: u8| {
-                    f32::from(channel) * (1.0 - alpha) + f32::from(ink) * alpha
-                };
-                let luma = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                let before = luma(
+                let step = doodle_step(background);
+                // Dark lines on light colours, light lines on dark ones, each
+                // within the half step of alpha a byte cannot resolve.
+                let light = luma(
                     f32::from(background.r()),
                     f32::from(background.g()),
                     f32::from(background.b()),
-                );
-                let after = luma(
-                    over(background.r(), ink[0]),
-                    over(background.g(), ink[1]),
-                    over(background.b(), ink[2]),
-                );
+                ) > 142.5;
+                let wanted = if light {
+                    -DARK_INK_STEP
+                } else {
+                    LIGHT_INK_STEP
+                };
                 assert!(
-                    (after - before).abs() >= 20.0,
-                    "doodles fade into {background:?}: {before} to {after}"
+                    (step - wanted).abs() <= 0.5,
+                    "doodles on {background:?} move luma by {step}, not {wanted}"
                 );
             }
         }
-        // WhatsApp's own light and dark defaults keep their familiar look.
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(245, 241, 235))), 28);
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(22, 23, 23))), 42);
+    }
+
+    #[test]
+    fn doodles_match_whatsapp_webs_default_wallpapers() {
+        // WhatsApp Web's own defaults, from its doodle tiles and the opacity
+        // its WAWebWallpaper module gives them: its white tile at 0.06 moves
+        // luma by +13.9 over #161717 (+14.2 over the earlier #0B141A, our
+        // dark theme's), its beige tile (ink rgb(156, 105, 72)) at 0.1 by
+        // -12.8 over #F5F1EB.
+        let close = |background: Color32, whatsapp: f32| {
+            let step = doodle_step(background);
+            assert!(
+                (step - whatsapp).abs() <= 0.5,
+                "doodles on {background:?} move luma by {step}, WhatsApp's by {whatsapp}"
+            );
+        };
+        close(Color32::from_rgb(0x16, 0x17, 0x17), 13.9);
+        close(Color32::from_rgb(0x0b, 0x14, 0x1a), 14.2);
+        close(Color32::from_rgb(0xf5, 0xf1, 0xeb), -12.8);
+        // Our light theme keeps WhatsApp's earlier #EFEAE2, at the same step.
+        close(Color32::from_rgb(0xef, 0xea, 0xe2), -12.8);
+        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(22, 23, 23))), 15);
+        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(11, 20, 26))), 15);
+        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(245, 241, 235))), 16);
+        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(239, 234, 226))), 16);
     }
 
     fn ink_alpha(ink: Color32) -> u8 {
@@ -489,7 +620,7 @@ mod tests {
             std::fs::read(&small).unwrap(),
             std::fs::read(&chosen).unwrap()
         );
-        assert_eq!(decode(&small).unwrap().size, [64, 32]);
+        assert_eq!(decode(&small).unwrap().resolution(), [64, 32]);
         assert!(chosen.exists(), "the original stays where it was");
 
         // A large photo is scaled to the bound, keeps its shape, and
@@ -501,7 +632,7 @@ mod tests {
         assert!(!small.exists(), "the earlier copy is gone");
         let (width, height) = image::image_dimensions(&copy).unwrap();
         assert_eq!((width, height), (MAX_SIDE, 640));
-        assert_eq!(decode(&copy).unwrap().size, [2560, 640]);
+        assert_eq!(decode(&copy).unwrap().resolution(), [2560, 640]);
 
         // Something that is not an image is refused and the copy survives.
         let text = root.path().join("notes.png");
@@ -550,12 +681,105 @@ mod tests {
             std::thread::yield_now();
             custom.sync(Some(&path), &waker);
         }
-        let (generation, image) = custom.ready().expect("decoded");
-        assert_eq!(image.size, [20, 10]);
+        let generation = custom.ready().expect("decoded").generation;
+        assert_eq!(
+            custom.lock().image.as_ref().map(|image| image.resolution()),
+            Some([20, 10])
+        );
         custom.reload();
         custom.sync(Some(&path), &waker);
-        assert!(custom.ready().is_none_or(|(next, _)| next > generation));
+        assert!(
+            custom
+                .ready()
+                .is_none_or(|next| next.generation > generation)
+        );
         custom.sync(None, &waker);
         assert!(custom.ready().is_none());
+    }
+
+    #[test]
+    fn the_pixels_go_with_the_upload_and_a_window_without_them_decodes_again() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("wallpaper.png");
+        write_image(&path, 20, 10);
+        let waker = crate::backend::Waker::default();
+        let mut custom = CustomImage::default();
+        let decode = |custom: &mut CustomImage| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            custom.sync(Some(&path), &waker);
+            while custom.lock().image.is_none() && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+                custom.sync(Some(&path), &waker);
+            }
+        };
+        decode(&mut custom);
+        let ready = custom.ready().expect("decoded");
+        let window = egui::Context::default();
+        let texture = image_texture(&window, &ready).expect("uploaded");
+        assert_eq!(texture.resolution(), [20, 10]);
+        assert!(
+            custom.lock().image.is_none(),
+            "the pixels stayed beside the texture"
+        );
+        // The same window draws from its texture without asking for anything.
+        assert!(image_texture(&window, &ready).is_some());
+        assert!(!custom.lock().wanted);
+
+        // A second window finds no pixels: it has none for now, and the file
+        // decodes again for it. It keeps asking while the decode runs.
+        let other = egui::Context::default();
+        assert!(image_texture(&other, &ready).is_none());
+        custom.sync(Some(&path), &waker);
+        if custom.pending.is_some() {
+            assert!(image_texture(&other, &ready).is_none());
+        } else {
+            // A file this small can be decoded within that same call.
+            assert!(custom.lock().image.is_some(), "decoding again");
+        }
+        decode(&mut custom);
+        let ready = custom.ready().expect("still decoded");
+        assert_eq!(ready.generation, texture_generation(&window));
+        assert!(image_texture(&other, &ready).is_some());
+        assert!(custom.lock().image.is_none());
+        // Both windows have their texture: that decode answered the asking, and no third one
+        // starts to leave its pixels behind.
+        custom.sync(Some(&path), &waker);
+        assert!(custom.pending.is_none(), "decoded a third time");
+    }
+
+    /// A file that stopped decoding since it was shown is not decoded again and again for a
+    /// window that has no texture: that window draws the colour until the setting changes.
+    #[test]
+    fn a_wallpaper_that_no_longer_decodes_is_not_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("wallpaper.png");
+        write_image(&path, 20, 10);
+        let waker = crate::backend::Waker::default();
+        let mut custom = CustomImage::default();
+        let settle = |custom: &mut CustomImage| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            custom.sync(Some(&path), &waker);
+            while custom.pending.is_some() && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+                custom.sync(Some(&path), &waker);
+            }
+        };
+        settle(&mut custom);
+        let ready = custom.ready().expect("decoded");
+        assert!(image_texture(&egui::Context::default(), &ready).is_some());
+        std::fs::write(&path, b"not a picture any more").unwrap();
+        let other = egui::Context::default();
+        assert!(image_texture(&other, &ready).is_none());
+        settle(&mut custom);
+        assert!(custom.ready().is_none(), "the colour, not a half image");
+        assert!(image_texture(&other, &ready).is_none());
+        custom.sync(Some(&path), &waker);
+        assert!(custom.pending.is_none(), "tried again");
+    }
+
+    fn texture_generation(ctx: &egui::Context) -> u64 {
+        ctx.data(|data| data.get_temp::<ImageTexture>(image_texture_id()))
+            .expect("a texture")
+            .generation
     }
 }

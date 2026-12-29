@@ -1,4 +1,4 @@
-//! Mentioning everyone in a group.
+//! Mentioning everyone in a group, and spelling out mentions in forwards.
 //!
 //! The message body keeps the visible token `@all`. A localized word, such
 //! as `@todos`, is only a way to type it: the composer rewrites that word to
@@ -88,8 +88,9 @@ pub fn everyone_alias(locale: Locale) -> String {
 
 /// Whether `text` contains the wire token `@all` on its own.
 pub fn has_everyone_token(text: &str) -> bool {
-    text.char_indices()
-        .any(|(at, character)| character == '@' && everyone_token_end(text, at).is_some())
+    mention_starts(text)
+        .into_iter()
+        .any(|at| everyone_token_end(text, at).is_some())
 }
 
 /// End byte of an `@all` token whose `@` is at `at`.
@@ -109,20 +110,15 @@ pub fn rewrite_alias(text: &mut String, alias: &str) -> bool {
         && !alias.chars().any(char::is_whitespace)
     {
         let mut out = String::with_capacity(text.len());
-        let mut skip_until = 0;
-        for (at, character) in text.char_indices() {
-            if at < skip_until {
-                continue;
-            }
-            if character == '@'
-                && let Some(end) = token_end(text, at, alias, true)
-            {
+        let mut copied = 0;
+        for at in mention_starts(text) {
+            if let Some(end) = token_end(text, at, alias, true) {
+                out.push_str(&text[copied..at]);
                 out.push_str("@all");
-                skip_until = end;
-                continue;
+                copied = end;
             }
-            out.push(character);
         }
+        out.push_str(&text[copied..]);
         *text = out;
     }
     has_everyone_token(text)
@@ -130,10 +126,86 @@ pub fn rewrite_alias(text: &mut String, alias: &str) -> bool {
 
 /// Whether the composer query should offer everyone.
 ///
-/// An empty query matches, and so does a prefix of `all` or of `alias`.
+/// An empty query matches, and so does a prefix of `all` or of `alias`,
+/// ignoring case and accents. A query of accents alone folds to nothing
+/// and matches neither.
 pub fn everyone_query_matches(query: &str, alias: &str) -> bool {
-    let query = query.trim().trim_start_matches('@').to_lowercase();
-    query.is_empty() || ALL_USER.starts_with(&query) || alias.to_lowercase().starts_with(&query)
+    let typed = query.trim().trim_start_matches('@');
+    let query = crate::util::search_key(typed);
+    if query.is_empty() {
+        return typed.is_empty();
+    }
+    ALL_USER.starts_with(&query) || crate::util::search_key(alias).starts_with(&query)
+}
+
+/// Writes each `@<user>` token that names one of `names` (`user`, name) as
+/// `@<name>`, for a forward, which carries no mentions: WhatsApp sends it
+/// without them so nobody is tagged again, and the bare token would read as a
+/// number or privacy id. The token is a whole run of digits after an `@`
+/// that starts a mention, as the message view reads it. Other tokens,
+/// `@all` among them, stay as they are.
+pub fn spell_out(text: &str, names: &[(String, String)]) -> String {
+    if names.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for at in mention_starts(text) {
+        if at < copied {
+            continue;
+        }
+        let digits = text[at + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len() - at - 1);
+        let user = &text[at + 1..at + 1 + digits];
+        let Some((_, name)) = names
+            .iter()
+            .find(|(known, name)| !user.is_empty() && known == user && !name.is_empty())
+        else {
+            continue;
+        };
+        out.push_str(&text[copied..at]);
+        out.push('@');
+        out.push_str(name);
+        copied = at + 1 + digits;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Each `@` of `text` that may start a mention: one with a boundary before
+/// it and outside every address.
+fn mention_starts(text: &str) -> Vec<usize> {
+    outside_links(text, |at| boundary_before(text, at))
+}
+
+/// Each `@` of `text` that may name a member: one the composer offers names
+/// after and the message view highlights, so not inside a word or an address.
+pub fn member_starts(text: &str) -> Vec<usize> {
+    outside_links(text, |at| {
+        text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_alphanumeric())
+    })
+}
+
+/// Each `@` of `text` that `may_start` accepts and that is no part of a web
+/// or mail address: `https://mastodon.social/@all` names a page, not people.
+fn outside_links(text: &str, may_start: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut starts: Vec<usize> = text
+        .match_indices('@')
+        .map(|(at, _)| at)
+        .filter(|&at| may_start(at))
+        .collect();
+    if !starts.is_empty() {
+        let links = crate::markup::link_ranges(text);
+        starts.retain(|&at| {
+            let next = links.partition_point(|link| link.end <= at);
+            links.get(next).is_none_or(|link| at < link.start)
+        });
+    }
+    starts
 }
 
 fn token_end(text: &str, at: usize, token: &str, ignore_case: bool) -> Option<usize> {
@@ -192,6 +264,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_forward_spells_out_the_people_it_names() {
+        let names = [
+            ("100000000001".to_owned(), "Ada Lovelace".to_owned()),
+            ("4915700000002".to_owned(), "+49 157 00000002".to_owned()),
+        ];
+        assert_eq!(
+            spell_out("@100000000001 and (@4915700000002), see @all", &names),
+            "@Ada Lovelace and (@+49 157 00000002), see @all"
+        );
+        // Only a whole token that starts a mention, and only a known one.
+        assert_eq!(
+            spell_out(
+                "@1000000000012 a@100000000001 @999999999 @100000000001.",
+                &names
+            ),
+            "@1000000000012 a@100000000001 @999999999 @Ada Lovelace."
+        );
+        assert_eq!(spell_out("@", &names), "@");
+        assert_eq!(spell_out("@100000000001", &[]), "@100000000001");
+    }
+
+    #[test]
     fn the_wire_token_is_a_whole_word() {
         assert!(has_everyone_token("Hello @all"));
         assert!(has_everyone_token("@all"));
@@ -205,6 +299,42 @@ mod tests {
         assert!(!has_everyone_token(".@all"));
         assert!(!has_everyone_token("@ALL"));
         assert!(!has_everyone_token("@All"));
+    }
+
+    #[test]
+    fn an_address_mentions_nobody() {
+        for address in [
+            "https://mastodon.social/@all",
+            "see mastodon.social/@all.",
+            "(https://example.com/?to=@all)",
+            "https://example.com/#@all",
+            "www.example.com/a,@all",
+        ] {
+            assert!(!has_everyone_token(address), "{address}");
+            let mut text = address.replace("@all", "@todos");
+            let typed = text.clone();
+            assert!(!rewrite_alias(&mut text, "todos"), "{address}");
+            assert_eq!(text, typed);
+        }
+        // An address beside the mention does not take it away.
+        for text in [
+            "https://mastodon.social/@all @all",
+            "@all https://mastodon.social/@all",
+            "(@all) example.com",
+            "either/@all",
+            "*@all*",
+            "olá,@all!",
+        ] {
+            assert!(has_everyone_token(text), "{text}");
+        }
+        let mut text = "@todos https://example.com/@todos (@todos)".to_owned();
+        assert!(rewrite_alias(&mut text, "todos"));
+        assert_eq!(text, "@all https://example.com/@todos (@all)");
+        let names = [("100000000001".to_owned(), "Ada".to_owned())];
+        assert_eq!(
+            spell_out("@100000000001 https://example.com/@100000000001", &names),
+            "@Ada https://example.com/@100000000001"
+        );
     }
 
     #[test]
@@ -232,6 +362,9 @@ mod tests {
         assert!(everyone_query_matches("@to", "todos"));
         assert!(!everyone_query_matches("tom", "todos"));
         assert!(!everyone_query_matches("todosa", "todos"));
+        assert!(everyone_query_matches("tó", "todos"));
+        assert!(everyone_query_matches("ev", "Évery"));
+        assert!(!everyone_query_matches("\u{301}", "todos"));
         assert!(everyone_query_matches("所", "所有人"));
         assert!(!everyone_query_matches("人", "所有人"));
     }
@@ -240,6 +373,7 @@ mod tests {
     fn aliases_come_from_the_catalog() {
         assert_eq!(everyone_alias(Locale::English), "all");
         assert_eq!(everyone_alias(Locale::PortugueseBrazil), "todos");
+        assert_eq!(everyone_alias(Locale::PortuguesePortugal), "todos");
         assert_eq!(everyone_alias(Locale::German), "alle");
         assert_eq!(everyone_alias(Locale::Spanish), "todos");
         assert_eq!(everyone_alias(Locale::Italian), "tutti");

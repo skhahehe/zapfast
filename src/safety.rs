@@ -2,9 +2,49 @@
 
 use std::path::Path;
 
+/// Invisible formatting characters that can make a name read as something
+/// else: the bidirectional controls (U+202E shows `invoice\u{202E}fdp.scr` as
+/// `invoicercs.pdf`) and the zero-width ones that hide inside it. The joiners
+/// U+200C and U+200D stay, since scripts and emoji sequences need them.
+pub fn disguises(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// A sender's file name with every control or disguising character replaced
+/// by `_`, so the name shown is the name saved.
+pub fn plain_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || disguises(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether `value` holds a character no URL handed to the desktop should.
+fn hides_anything(value: &str) -> bool {
+    value.chars().any(|c| c.is_control() || disguises(c)) || value.contains('\\')
+}
+
 /// Preview metadata may supply a bare host, but never a desktop URI scheme.
 pub fn preview_url(value: &str) -> Option<String> {
-    if value.chars().any(char::is_control) || value.contains('\\') {
+    if hides_anything(value) {
         return None;
     }
     let value = value.trim();
@@ -15,9 +55,36 @@ pub fn preview_url(value: &str) -> Option<String> {
     (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then(|| url.to_string())
 }
 
+/// The first web address in `text`, without the punctuation around it.
+pub fn first_link(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_start_matches(['(', '[', '<', '"', '\'']);
+        (token.starts_with("http://") || token.starts_with("https://")).then(|| {
+            let mut link = token;
+            loop {
+                let trimmed = link.trim_end_matches(['.', ',', '?', '!', ';', ':', '>', '"', '\'']);
+                // A closing bracket stays while the link opened one for it.
+                let closes = |open: char, close: char| {
+                    trimmed.ends_with(close)
+                        && trimmed.matches(close).count() > trimmed.matches(open).count()
+                };
+                let trimmed = if closes('(', ')') || closes('[', ']') {
+                    &trimmed[..trimmed.len() - 1]
+                } else {
+                    trimmed
+                };
+                if trimmed.len() == link.len() {
+                    break trimmed.to_owned();
+                }
+                link = trimmed;
+            }
+        })
+    })
+}
+
 /// Check again at the action boundary, including previews already in archives.
 pub fn external_url(value: &str) -> Option<String> {
-    if value.chars().any(char::is_control) || value.contains('\\') {
+    if hides_anything(value) {
         return None;
     }
     let url = reqwest::Url::parse(value).ok()?;
@@ -193,6 +260,49 @@ pub fn can_open_attachment(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_cannot_hide_their_extension() {
+        assert_eq!(plain_file_name("invoice\u{202E}fdp.scr"), "invoice_fdp.scr");
+        assert_eq!(
+            plain_file_name("a\u{2066}b\u{200F}c\u{FEFF}\u{200B}.pdf"),
+            "a_b_c__.pdf"
+        );
+        assert_eq!(plain_file_name("tab\there.txt"), "tab_here.txt");
+        // Joiners belong to scripts and emoji sequences, not disguises.
+        let joined = "می\u{200C}خواهم 👩\u{200D}💻.pdf";
+        assert_eq!(plain_file_name(joined), joined);
+        assert!(external_url("https://example.com/\u{202E}fdp.exe").is_none());
+        assert!(preview_url("example.com/\u{2067}x").is_none());
+    }
+
+    #[test]
+    fn first_link_trims_punctuation() {
+        assert_eq!(
+            first_link("see https://ex.com/a, ok?").as_deref(),
+            Some("https://ex.com/a")
+        );
+        assert_eq!(
+            first_link("(https://ex.com/a)").as_deref(),
+            Some("https://ex.com/a")
+        );
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        assert_eq!(first_link(wiki).as_deref(), Some(wiki));
+        assert_eq!(
+            first_link("(see https://en.wikipedia.org/wiki/Rust_(programming_language))")
+                .as_deref(),
+            Some(wiki)
+        );
+        assert_eq!(
+            first_link("(https://en.wikipedia.org/wiki/Rust_(programming_language)).").as_deref(),
+            Some(wiki)
+        );
+        assert_eq!(
+            first_link("https://ex.com/a). Next").as_deref(),
+            Some("https://ex.com/a")
+        );
+        assert_eq!(first_link("no link here"), None);
+    }
 
     #[test]
     fn call_links_are_recognised_and_nothing_else() {

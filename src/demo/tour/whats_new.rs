@@ -86,9 +86,9 @@ fn videos(app: &mut App) {
     // The clip's own picture as the poster, not a blurry placeholder.
     let poster = |path: &std::path::Path| {
         crate::animation::video_frame(path, 12).and_then(|frame| {
-            let [width, height] = frame.size;
+            let [width, height] = frame.resolution();
             let rgb: Vec<u8> = frame
-                .pixels
+                .pixels()
                 .iter()
                 .flat_map(|pixel| {
                     let [r, g, b, _] = pixel.to_srgba_unmultiplied();
@@ -137,6 +137,7 @@ fn videos(app: &mut App) {
         chat.last_activity = row.timestamp;
         chat.last = Some(crate::model::LastMessage {
             labelled: row.content.labelled(),
+            missed_call: false,
             from_me: row.from_me,
             sender: row.sender.clone(),
             sender_name: row.sender_name.clone(),
@@ -171,7 +172,8 @@ pub(super) fn script() -> Vec<Cue> {
     add(10.3, Click(left));
     add(12.0, Move(OldestHit));
     add(12.4, Click(left));
-    add(14.8, esc("Esc · Close search"));
+    // Picking a result closes search on its own, so no Escape here: it
+    // would close the chat.
 
     // Photos open in the app.
     add(15.4, Key(K::End, command(), "Ctrl + End · Latest messages"));

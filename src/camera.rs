@@ -2,7 +2,7 @@
 //! linuxvideo on Linux, AVFoundation on macOS and Media Foundation on Windows
 //! through nokhwa.
 //!
-//! A camera hands over frames in its own format (YUYV, NV12, MJPEG, RGB or
+//! A camera hands over frames in its own format (YU12/I420, YUYV, NV12, MJPEG, RGB or
 //! grey) and at its own size. [`Source`] asks for the mode that best fits the
 //! call and turns each frame into tightly packed YUV 4:2:0 at a size within
 //! the call's budget, which is what the H.264 encoder and the corner preview
@@ -12,6 +12,7 @@
 /// A pixel layout this module converts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pixel {
+    I420,
     Nv12,
     Yuyv,
     Mjpeg,
@@ -100,13 +101,10 @@ impl Source {
         self.size
     }
 
-    /// The camera's own frame rate, as the driver granted it. A camera that would not say is
-    /// taken to deliver 30 frames a second.
+    /// The rate a call plans for, from what the driver granted: a camera that reports under 5
+    /// frames a second, or would not say, is taken to deliver 30 (see `granted_fps`).
     pub fn fps(&self) -> u32 {
-        match self.camera.mode().fps {
-            0 => 30,
-            fps => fps,
-        }
+        granted_fps(self.camera.mode().fps)
     }
 
     /// Waits for the next frame and writes it into `out` as YUV 4:2:0 of `size`: the Y plane,
@@ -114,9 +112,14 @@ impl Source {
     /// a call sends a smaller picture when its path carries less.
     pub fn read(&mut self, out: &mut [u8], size: (usize, usize)) -> Read {
         let mut taken = None;
-        let converted = self.camera.read(|pixel, data, width, height| {
+        let converted = self.camera.read(|pixel, data, width, height, stride| {
             taken = Some(std::time::Instant::now());
-            let Some(picture) = to_i420(pixel, data, width, height) else {
+            let picture = match pixel {
+                Pixel::I420 => planar_to_i420(data, width, height, stride),
+                Pixel::Nv12 => nv12_to_i420(data, width, height, stride),
+                _ => to_i420(pixel, data, width, height),
+            };
+            let Some(picture) = picture else {
                 return false;
             };
             picture.scale_into(size, out);
@@ -138,7 +141,7 @@ impl Source {
         let mut taken = None;
         match self
             .camera
-            .read(|_, _, _, _| taken = Some(std::time::Instant::now()))
+            .read(|_, _, _, _, _| taken = Some(std::time::Instant::now()))
         {
             Ok(()) => Read::Frame(taken.unwrap_or_else(std::time::Instant::now)),
             Err(error) => {
@@ -154,6 +157,15 @@ impl Source {
     }
 }
 
+/// The rate a call plans for from what the driver reports. Windows cameras through Media
+/// Foundation can report 1 fps while delivering 15 or 30; planning for 1 fps sizes every frame
+/// for a whole second and makes every fifth one a keyframe, which floods the link until the
+/// measured cadence corrects it. Too high a guess only makes frames smaller until then, so a
+/// rate below 5 is taken as unknown.
+fn granted_fps(reported: u32) -> u32 {
+    if reported < 5 { 30 } else { reported }
+}
+
 /// The mode a call asks for: the largest size that fits the budget either
 /// way round at a usable rate, raw YUV before MJPEG at the same size since it
 /// costs no decoding. A camera with only bigger pictures gives its smallest.
@@ -164,7 +176,7 @@ pub fn choose_mode(modes: &[Mode], budget: (usize, usize), fps: u32) -> Option<M
         width.max(height) <= long && width.min(height) <= short
     };
     let preference = |pixel: Pixel| match pixel {
-        Pixel::Nv12 => 3,
+        Pixel::I420 | Pixel::Nv12 => 3,
         Pixel::Yuyv => 2,
         Pixel::Mjpeg => 1,
         _ => 0,
@@ -262,11 +274,12 @@ fn sample(from: &[u8], from_size: (usize, usize), to: &mut [u8], to_size: (usize
 }
 
 /// Converts one camera frame to YUV 4:2:0, dropping an odd last row or
-/// column. `None` when the data does not hold a whole frame.
+/// column. YU12 requires even dimensions. `None` when the data does not hold a whole frame.
 pub fn to_i420(pixel: Pixel, data: &[u8], width: usize, height: usize) -> Option<I420> {
     match pixel {
+        Pixel::I420 => planar_to_i420(data, width, height, width),
         Pixel::Yuyv => yuyv_to_i420(data, width, height),
-        Pixel::Nv12 => nv12_to_i420(data, width, height),
+        Pixel::Nv12 => nv12_to_i420(data, width, height, width),
         Pixel::Mjpeg => {
             let picture =
                 image::load_from_memory_with_format(data, image::ImageFormat::Jpeg).ok()?;
@@ -295,6 +308,39 @@ pub fn to_i420(pixel: Pixel, data: &[u8], width: usize, height: usize) -> Option
             })
         }
     }
+}
+
+/// V4L2 YU12 stores Y, U, V in one buffer; chroma rows have half the luma stride.
+fn planar_to_i420(data: &[u8], width: usize, height: usize, stride: usize) -> Option<I420> {
+    if width < 2
+        || height < 2
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+        || stride < width
+        || !stride.is_multiple_of(2)
+    {
+        return None;
+    }
+    let y_len = stride.checked_mul(height)?;
+    let chroma_stride = stride / 2;
+    let chroma_len = chroma_stride.checked_mul(height / 2)?;
+    let total = y_len.checked_add(chroma_len.checked_mul(2)?)?;
+    let data = data.get(..total)?;
+    let plane = |offset: usize, row_stride: usize, columns: usize, rows: usize| {
+        let mut out = Vec::with_capacity(columns * rows);
+        for row in 0..rows {
+            let start = offset + row * row_stride;
+            out.extend_from_slice(&data[start..start + columns]);
+        }
+        out
+    };
+    Some(I420 {
+        width,
+        height,
+        y: plane(0, stride, width, height),
+        u: plane(y_len, chroma_stride, width / 2, height / 2),
+        v: plane(y_len + chroma_len, chroma_stride, width / 2, height / 2),
+    })
 }
 
 fn yuyv_to_i420(data: &[u8], width: usize, height: usize) -> Option<I420> {
@@ -326,18 +372,23 @@ fn yuyv_to_i420(data: &[u8], width: usize, height: usize) -> Option<I420> {
     })
 }
 
-fn nv12_to_i420(data: &[u8], width: usize, height: usize) -> Option<I420> {
+/// V4L2 NV12 stores the Y plane and then interleaved UV rows in one buffer,
+/// both with the driver's row stride. Apple's ISP pads its portrait modes'
+/// rows (720 wide in 768 bytes), so reading rows `width` apart shears them.
+fn nv12_to_i420(data: &[u8], width: usize, height: usize, stride: usize) -> Option<I420> {
     let (even_w, even_h) = (width & !1, height & !1);
     let chroma_rows = height.div_ceil(2);
-    let chroma_stride = width.div_ceil(2) * 2;
-    if even_w == 0 || even_h == 0 || data.len() < width * height + chroma_stride * chroma_rows {
+    let chroma_stride = stride.max(width.div_ceil(2).checked_mul(2)?);
+    let y_len = stride.checked_mul(height)?;
+    let total = y_len.checked_add(chroma_stride.checked_mul(chroma_rows)?)?;
+    if even_w == 0 || even_h == 0 || stride < width || data.len() < total {
         return None;
     }
     let mut y = Vec::with_capacity(even_w * even_h);
     for row in 0..even_h {
-        y.extend_from_slice(&data[row * width..row * width + even_w]);
+        y.extend_from_slice(&data[row * stride..row * stride + even_w]);
     }
-    let chroma = &data[width * height..];
+    let chroma = &data[y_len..];
     let mut u = Vec::with_capacity(even_w * even_h / 4);
     let mut v = Vec::with_capacity(even_w * even_h / 4);
     for row in 0..even_h / 2 {
@@ -401,6 +452,197 @@ fn rgb_to_i420(data: &[u8], width: usize, height: usize, bgr: bool) -> Option<I4
     })
 }
 
+/// The largest photo the viewfinder takes, either way round.
+const PHOTO_BUDGET: (usize, usize) = (1920, 1080);
+/// The largest picture the viewfinder shows while it waits, either way round:
+/// converting the whole frame each time held a 1080p camera to a few frames a
+/// second, so the full frame is converted once, when the photo is taken.
+const PREVIEW_BUDGET: (usize, usize) = (960, 540);
+
+/// A camera opened to take a photo, through the same [`Source`] a video call
+/// reads. A thread of its own reads it (the platforms' capture objects are
+/// not all `Send`) and keeps only the newest frame: as YUV at its full size,
+/// for the photo, and as a smaller RGBA picture for the window to show.
+/// Dropping it lets the camera go once the frame being read arrives.
+pub struct Viewfinder {
+    shared: std::sync::Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    stop: std::sync::atomic::AtomicBool,
+    latest: std::sync::Mutex<Option<Latest>>,
+    error: std::sync::Mutex<Option<String>>,
+}
+
+/// The newest frame the camera delivered.
+#[derive(Clone)]
+struct Latest {
+    preview: std::sync::Arc<egui::ColorImage>,
+    full: Full,
+}
+
+/// A frame at the size the photo is taken at.
+#[derive(Clone)]
+enum Full {
+    /// YUV 4:2:0 as [`Source::read`] writes it, converted only when taken.
+    Yuv {
+        planes: std::sync::Arc<Vec<u8>>,
+        size: (usize, usize),
+    },
+    /// A picture already in RGBA, as tests and the demo hand over.
+    #[cfg(any(test, feature = "demo"))]
+    Image(std::sync::Arc<egui::ColorImage>),
+}
+
+impl Full {
+    fn image(&self) -> egui::ColorImage {
+        match self {
+            Self::Yuv { planes, size } => {
+                let (width, height) = *size;
+                let (luma, chroma) = (width * height, (width / 2) * (height / 2));
+                crate::video::rgb_image(
+                    &planes[..luma],
+                    &planes[luma..luma + chroma],
+                    &planes[luma + chroma..luma + 2 * chroma],
+                    (width, width / 2, width / 2),
+                    *size,
+                    *size,
+                    0,
+                )
+            }
+            #[cfg(any(test, feature = "demo"))]
+            Self::Image(image) => (**image).clone(),
+        }
+    }
+}
+
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Shared {
+    fn fail(&self, error: String, repaint: &egui::Context) {
+        log::warn!("[CAMERA] the viewfinder stopped: {error}");
+        *locked(&self.error) = Some(error);
+        repaint.request_repaint();
+    }
+}
+
+impl Viewfinder {
+    /// Opens the first camera; every frame it delivers repaints `repaint`.
+    pub fn open(repaint: egui::Context) -> Self {
+        let shared = std::sync::Arc::new(Shared::default());
+        let reader = shared.clone();
+        let painter = repaint.clone();
+        let spawned = std::thread::Builder::new()
+            .name("viewfinder".to_owned())
+            .spawn(move || view(&reader, &painter));
+        if let Err(error) = spawned {
+            shared.fail(error.to_string(), &repaint);
+        }
+        Self { shared }
+    }
+
+    /// A viewfinder showing `frame`, with no camera behind it: tests and the
+    /// demo never open a real one.
+    #[cfg(any(test, feature = "demo"))]
+    pub fn showing(frame: egui::ColorImage) -> Self {
+        let frame = std::sync::Arc::new(frame);
+        let shared = Shared::default();
+        *locked(&shared.latest) = Some(Latest {
+            preview: frame.clone(),
+            full: Full::Image(frame),
+        });
+        Self {
+            shared: std::sync::Arc::new(shared),
+        }
+    }
+
+    /// A viewfinder whose camera could not open, for tests and the demo.
+    #[cfg(any(test, feature = "demo"))]
+    pub fn failed(error: &str) -> Self {
+        let shared = Shared::default();
+        *locked(&shared.error) = Some(error.to_owned());
+        Self {
+            shared: std::sync::Arc::new(shared),
+        }
+    }
+
+    /// The picture to show, once the camera has delivered one.
+    pub fn preview(&self) -> Option<std::sync::Arc<egui::ColorImage>> {
+        locked(&self.shared.latest)
+            .as_ref()
+            .map(|latest| latest.preview.clone())
+    }
+
+    /// The newest frame at full size, as the photo, while the camera still
+    /// delivers: one that stopped keeps a last frame that is not one to take.
+    pub fn photo(&self) -> Option<egui::ColorImage> {
+        if self.error().is_some() {
+            return None;
+        }
+        let full = locked(&self.shared.latest).as_ref()?.full.clone();
+        Some(full.image())
+    }
+
+    /// Why the camera could not open or stopped delivering.
+    pub fn error(&self) -> Option<String> {
+        locked(&self.shared.error).clone()
+    }
+}
+
+impl Drop for Viewfinder {
+    fn drop(&mut self) {
+        self.shared
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The viewfinder's thread: reads frames until it is dropped.
+fn view(shared: &Shared, repaint: &egui::Context) {
+    let mut source = match Source::open(None, PHOTO_BUDGET, 30) {
+        Ok(source) => source,
+        Err(error) => return shared.fail(error, repaint),
+    };
+    let size = source.size();
+    let (width, height) = size;
+    let (luma, chroma) = (width * height, (width / 2) * (height / 2));
+    let preview = fit_even(size, PREVIEW_BUDGET);
+    while !shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut planes = vec![0u8; luma + 2 * chroma];
+        match source.read(&mut planes, size) {
+            Read::Frame(_) => {}
+            Read::Idle => continue,
+            Read::Ended => {
+                shared.fail("the camera stopped delivering frames".to_owned(), repaint);
+                break;
+            }
+        }
+        let image = crate::video::rgb_image(
+            &planes[..luma],
+            &planes[luma..luma + chroma],
+            &planes[luma + chroma..],
+            (width, width / 2, width / 2),
+            size,
+            preview,
+            0,
+        );
+        *locked(&shared.latest) = Some(Latest {
+            preview: std::sync::Arc::new(image),
+            full: Full::Yuv {
+                planes: std::sync::Arc::new(planes),
+                size,
+            },
+        });
+        repaint.request_repaint();
+    }
+    source.stop();
+}
+
 /// Video4Linux, read in Rust through linuxvideo.
 #[cfg(target_os = "linux")]
 mod backend {
@@ -410,6 +652,7 @@ mod backend {
 
     fn pixel(format: PixelFormat) -> Option<Pixel> {
         match &format.as_fourcc() {
+            b"YU12" => Some(Pixel::I420),
             b"NV12" => Some(Pixel::Nv12),
             b"YUYV" => Some(Pixel::Yuyv),
             b"MJPG" | b"JPEG" => Some(Pixel::Mjpeg),
@@ -422,6 +665,7 @@ mod backend {
 
     fn fourcc(pixel: Pixel) -> PixelFormat {
         PixelFormat::from_fourcc(*match pixel {
+            Pixel::I420 => b"YU12",
             Pixel::Nv12 => b"NV12",
             Pixel::Yuyv => b"YUYV",
             Pixel::Mjpeg => b"MJPG",
@@ -514,6 +758,7 @@ mod backend {
 
     pub struct Camera {
         stream: linuxvideo::stream::ReadStream,
+        stride: usize,
         mode: Mode,
     }
 
@@ -532,6 +777,7 @@ mod backend {
                 .map_err(|error| format!("the camera refused the format: {error}"))?;
             // The driver may have adjusted what was asked for.
             let granted = capture.format();
+            let stride = granted.bytes_per_line() as usize;
             let mode = Mode {
                 width: granted.width(),
                 height: granted.height(),
@@ -548,6 +794,7 @@ mod backend {
                 .map_err(|error| format!("the camera could not start: {error}"))?;
             Ok(Self {
                 stream,
+                stride,
                 mode: Mode { fps, ..mode },
             })
         }
@@ -559,7 +806,7 @@ mod backend {
         /// Waits for a frame and hands it to `convert`.
         pub fn read<R>(
             &mut self,
-            convert: impl FnOnce(Pixel, &[u8], usize, usize) -> R,
+            convert: impl FnOnce(Pixel, &[u8], usize, usize, usize) -> R,
         ) -> Result<R, String> {
             let mode = self.mode;
             let mut convert = Some(convert);
@@ -576,6 +823,7 @@ mod backend {
                             &view,
                             mode.width as usize,
                             mode.height as usize,
+                            self.stride,
                         )))
                     })
                     .map_err(|error| error.to_string())?;
@@ -587,6 +835,17 @@ mod backend {
 
         /// Linux stops the stream when the source is dropped.
         pub fn stop(&mut self) {}
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn yu12_is_a_readable_capture_format() {
+            let format = PixelFormat::from_fourcc(*b"YU12");
+            assert_eq!(pixel(format), Some(Pixel::I420));
+            assert_eq!(fourcc(Pixel::I420), format);
+        }
     }
 }
 
@@ -626,6 +885,7 @@ mod backend {
 
     fn frame_format(pixel: Pixel) -> &'static FrameFormat {
         let at = match pixel {
+            Pixel::I420 => unreachable!("YU12 is only enumerated by the Linux backend"),
             Pixel::Nv12 => 0,
             Pixel::Yuyv => 1,
             Pixel::Mjpeg => 2,
@@ -674,6 +934,57 @@ mod backend {
         Ok(())
     }
 
+    /// Opens the device in a format nokhwa can set. On macOS nokhwa lists both
+    /// ends of each frame-rate range but only sets a range's maximum, so a
+    /// FaceTime camera (15 to 30 fps) refuses the first listed format, its
+    /// 15 fps end. The highest frame rate is always a range's maximum.
+    fn first_open(index: &CameraIndex) -> Result<nokhwa::Camera, String> {
+        let kinds: &[RequestedFormatType] = if cfg!(target_os = "macos") {
+            &[
+                RequestedFormatType::AbsoluteHighestFrameRate,
+                RequestedFormatType::None,
+            ]
+        } else {
+            &[RequestedFormatType::None]
+        };
+        let mut failure = String::new();
+        for &kind in kinds {
+            let request = RequestedFormat::with_formats(kind, &READABLE);
+            match nokhwa::Camera::new(index.clone(), request) {
+                Ok(camera) => return Ok(camera),
+                Err(error) => {
+                    log::debug!("[CALL] the camera refused {kind}: {error}");
+                    failure = error.to_string();
+                }
+            }
+        }
+        Err(format!("the camera could not be opened: {failure}"))
+    }
+
+    /// The modes the backend can switch to. On macOS that is each format at
+    /// its highest frame rate, for the reason given at [`first_open`].
+    #[cfg(target_os = "macos")]
+    pub(super) fn settable(mut modes: Vec<Mode>) -> Vec<Mode> {
+        let highest = |of: &Mode, modes: &[Mode]| {
+            modes
+                .iter()
+                .filter(|other| {
+                    (other.width, other.height, other.pixel) == (of.width, of.height, of.pixel)
+                })
+                .map(|other| other.fps)
+                .max()
+                .unwrap_or(of.fps)
+        };
+        let all = modes.clone();
+        modes.retain(|mode| mode.fps == highest(mode, &all));
+        modes
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn settable(modes: Vec<Mode>) -> Vec<Mode> {
+        modes
+    }
+
     pub struct Camera {
         camera: nokhwa::Camera,
         mode: Mode,
@@ -688,20 +999,20 @@ mod backend {
                 Ok(number) => CameraIndex::Index(number),
                 Err(_) => CameraIndex::String(id.to_owned()),
             };
-            let any = RequestedFormat::with_formats(RequestedFormatType::None, &READABLE);
-            let mut camera = nokhwa::Camera::new(index, any)
-                .map_err(|error| format!("the camera could not be opened: {error}"))?;
-            let modes: Vec<Mode> = camera
-                .compatible_camera_formats()
-                .map_err(|error| format!("the camera's formats could not be read: {error}"))?
-                .into_iter()
-                .map(|format| Mode {
-                    width: format.resolution().width(),
-                    height: format.resolution().height(),
-                    fps: format.frame_rate(),
-                    pixel: pixel(format.format()),
-                })
-                .collect();
+            let mut camera = first_open(&index)?;
+            let modes: Vec<Mode> = settable(
+                camera
+                    .compatible_camera_formats()
+                    .map_err(|error| format!("the camera's formats could not be read: {error}"))?
+                    .into_iter()
+                    .map(|format| Mode {
+                        width: format.resolution().width(),
+                        height: format.resolution().height(),
+                        fps: format.frame_rate(),
+                        pixel: pixel(format.format()),
+                    })
+                    .collect(),
+            );
             if let Some(chosen) = super::choose_mode(&modes, budget, fps) {
                 let format = CameraFormat::new(
                     Resolution::new(chosen.width, chosen.height),
@@ -736,7 +1047,7 @@ mod backend {
         /// Waits for a frame and hands it to `convert`.
         pub fn read<R>(
             &mut self,
-            convert: impl FnOnce(Pixel, &[u8], usize, usize) -> R,
+            convert: impl FnOnce(Pixel, &[u8], usize, usize, usize) -> R,
         ) -> Result<R, String> {
             let frame = self.camera.frame().map_err(|error| error.to_string())?;
             let resolution = frame.resolution();
@@ -745,6 +1056,7 @@ mod backend {
                 frame.buffer(),
                 resolution.width() as usize,
                 resolution.height() as usize,
+                resolution.width() as usize,
             ))
         }
 
@@ -758,7 +1070,138 @@ mod backend {
 
 #[cfg(test)]
 mod tests {
+    /// The photo is the newest frame converted at its full size, while the
+    /// preview stays the smaller picture; a camera that stopped gives none.
+    #[test]
+    fn a_viewfinder_takes_its_photo_from_the_full_frame() {
+        let (width, height) = (4, 2);
+        let mut planes = vec![200u8; width * height];
+        planes.extend(vec![128u8; 2 * (width / 2) * (height / 2)]);
+        let viewfinder = Viewfinder::showing(egui::ColorImage::filled([2, 1], egui::Color32::RED));
+        *locked(&viewfinder.shared.latest) = Some(Latest {
+            preview: std::sync::Arc::new(egui::ColorImage::filled([2, 1], egui::Color32::RED)),
+            full: Full::Yuv {
+                planes: std::sync::Arc::new(planes),
+                size: (width, height),
+            },
+        });
+        assert_eq!(viewfinder.preview().unwrap().resolution(), [2, 1]);
+        let photo = viewfinder.photo().unwrap();
+        assert_eq!(photo.resolution(), [4, 2]);
+        let [r, g, b, _] = photo.pixels()[0].to_array();
+        assert!(r == g && g == b && r > 180, "grey from neutral chroma");
+        *locked(&viewfinder.shared.error) = Some("gone".to_owned());
+        assert!(viewfinder.photo().is_none());
+    }
+
     use super::*;
+
+    #[test]
+    fn yu12_keeps_luma_and_separate_chroma_planes() {
+        let data = [1, 2, 3, 4, 5, 6, 7, 8, 40, 50, 180, 200];
+        let picture = to_i420(Pixel::I420, &data, 4, 2).unwrap();
+        assert_eq!(picture.y, data[..8]);
+        assert_eq!(picture.u, [40, 50]);
+        assert_eq!(picture.v, [180, 200]);
+        let mut out = [0; 12];
+        picture.scale_into((4, 2), &mut out);
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn yu12_skips_padding_in_each_plane() {
+        let data = [1, 2, 99, 99, 3, 4, 99, 99, 50, 99, 200, 99];
+        let picture = planar_to_i420(&data, 2, 2, 4).unwrap();
+        assert_eq!(picture.y, [1, 2, 3, 4]);
+        assert_eq!(picture.u, [50]);
+        assert_eq!(picture.v, [200]);
+    }
+
+    #[test]
+    fn yu12_preserves_multiple_chroma_rows_with_padding() {
+        let mut data = Vec::new();
+        for row in 0..4u8 {
+            data.extend([row; 4]);
+            data.extend([99; 4]);
+        }
+        for row in [[40, 41], [42, 43], [180, 181], [182, 183]] {
+            data.extend(row);
+            data.extend([99; 2]);
+        }
+        let picture = planar_to_i420(&data, 4, 4, 8).unwrap();
+        assert_eq!(picture.y, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+        assert_eq!(picture.u, [40, 41, 42, 43]);
+        assert_eq!(picture.v, [180, 181, 182, 183]);
+    }
+
+    #[test]
+    fn yu12_refuses_short_frames_and_invalid_layouts() {
+        for length in 0..12 {
+            assert!(planar_to_i420(&[0; 12][..length], 2, 2, 4).is_none());
+        }
+        for (width, height, stride) in [
+            (0, 2, 2),
+            (2, 0, 2),
+            (3, 2, 4),
+            (2, 3, 2),
+            (4, 2, 2),
+            (2, 2, 3),
+            (2, 2, usize::MAX - 1),
+        ] {
+            assert!(planar_to_i420(&[0; 32], width, height, stride).is_none());
+        }
+    }
+
+    #[test]
+    fn an_iriun_only_mode_is_usable_without_a_format_fallback() {
+        let mode = Mode {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            pixel: Pixel::I420,
+        };
+        assert_eq!(choose_mode(&[mode], (1280, 720), 25), Some(mode));
+    }
+
+    #[test]
+    #[ignore = "opens the real camera; run manually with Iriun connected"]
+    fn hardware_yu12_capture_encodes_and_decodes() {
+        use openh264::formats::YUVSource as _;
+        let mut source = Source::open(None, (1280, 720), 25).expect("camera opens");
+        assert_eq!(
+            source.camera.mode().pixel,
+            Pixel::I420,
+            "select a YU12 camera"
+        );
+        let (width, height) = source.size();
+        let mut frame = vec![0; width * height * 3 / 2];
+        let mut encoder = openh264::encoder::Encoder::new().unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        for _ in 0..3 {
+            assert!(matches!(
+                source.read(&mut frame, (width, height)),
+                Read::Frame(_)
+            ));
+            let (y, chroma) = frame.split_at(width * height);
+            let (u, v) = chroma.split_at(width * height / 4);
+            let picture = openh264::formats::YUVSlices::new(
+                (y, u, v),
+                (width, height),
+                (width, width / 2, width / 2),
+            );
+            let unit = encoder.encode(&picture).expect("frame encodes").to_vec();
+            assert!(!unit.is_empty());
+            let decoded = decoder
+                .decode(&unit)
+                .expect("frame decodes")
+                .expect("whole picture");
+            assert_eq!(decoded.dimensions(), (width, height));
+        }
+        source.stop();
+        eprintln!(
+            "Captured, encoded and decoded 3 YU12 frames at {width}x{height}; no images saved"
+        );
+    }
 
     #[test]
     fn yuyv_keeps_every_luma_sample_and_averages_chroma_down() {
@@ -777,6 +1220,36 @@ mod tests {
         assert_eq!(picture.y, [1, 2, 3, 4]);
         assert_eq!(picture.u, [50]);
         assert_eq!(picture.v, [60]);
+    }
+
+    #[test]
+    fn nv12_skips_padding_in_luma_and_chroma_rows() {
+        // A 2x2 picture in rows of 4 bytes, the last 2 of each padding.
+        let data = [1, 2, 0, 0, 3, 4, 0, 0, 50, 60, 0, 0];
+        let picture = nv12_to_i420(&data, 2, 2, 4).unwrap();
+        assert_eq!(picture.y, [1, 2, 3, 4]);
+        assert_eq!(picture.u, [50]);
+        assert_eq!(picture.v, [60]);
+    }
+
+    #[test]
+    fn nv12_keeps_every_chroma_row_with_padding() {
+        // A 2x4 picture, as Apple's ISP pads its portrait modes.
+        let data = [
+            1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0, 7, 8, 0, 0, // Y
+            50, 60, 0, 0, 51, 61, 0, 0, // UV
+        ];
+        let picture = nv12_to_i420(&data, 2, 4, 4).unwrap();
+        assert_eq!(picture.y, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(picture.u, [50, 51]);
+        assert_eq!(picture.v, [60, 61]);
+    }
+
+    #[test]
+    fn nv12_refuses_short_frames_and_strides_narrower_than_the_picture() {
+        assert!(nv12_to_i420(&[1, 2, 0, 0, 3, 4, 0, 0, 50, 60], 2, 2, 4).is_none());
+        assert!(nv12_to_i420(&[1, 2, 3, 4, 50, 60], 2, 2, 1).is_none());
+        assert!(nv12_to_i420(&[], usize::MAX, 2, usize::MAX).is_none());
     }
 
     #[test]
@@ -832,6 +1305,15 @@ mod tests {
     }
 
     #[test]
+    fn an_implausibly_low_reported_rate_is_planned_as_thirty() {
+        assert_eq!(granted_fps(0), 30);
+        assert_eq!(granted_fps(1), 30);
+        assert_eq!(granted_fps(4), 30);
+        assert_eq!(granted_fps(5), 5);
+        assert_eq!(granted_fps(15), 15);
+    }
+
+    #[test]
     fn a_call_asks_for_the_largest_mode_that_fits_at_a_usable_rate() {
         let mode = |width, height, pixel, fps| Mode {
             width,
@@ -866,5 +1348,28 @@ mod tests {
         // A portrait camera fits the budget turned upright.
         let upright = [mode(720, 1280, Pixel::Nv12, 30)];
         assert_eq!(choose_mode(&upright, (1280, 720), 20).unwrap().height, 1280);
+    }
+
+    /// A MacBook's FaceTime camera lists each size at 15 and 30 fps, but
+    /// AVFoundation through nokhwa only accepts 30, the top of the range.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_offers_only_the_top_of_each_frame_rate_range() {
+        let mode = |width, height, fps| Mode {
+            width,
+            height,
+            fps,
+            pixel: Pixel::Yuyv,
+        };
+        let listed = vec![
+            mode(1920, 1080, 15),
+            mode(1920, 1080, 30),
+            mode(1280, 720, 15),
+            mode(1280, 720, 30),
+        ];
+        let settable = backend::settable(listed);
+        assert_eq!(settable, [mode(1920, 1080, 30), mode(1280, 720, 30)]);
+        let chosen = choose_mode(&settable, (1280, 720), 15).unwrap();
+        assert_eq!(chosen, mode(1280, 720, 30));
     }
 }

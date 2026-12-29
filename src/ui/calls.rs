@@ -10,7 +10,8 @@
 use egui::{Align, Frame, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
-use crate::i18n::{Locale, gettext};
+use crate::bidi::PainterExt as _;
+use crate::i18n::{Locale, gettext, ngettext};
 use crate::model::{Action, CallFilter, CallStatus, Content, Message};
 use crate::theme::{self, Icon};
 use crate::ui::focus::{Stop, TabStop};
@@ -26,6 +27,10 @@ pub struct Entry {
     /// Seconds the call was up.
     pub duration: u64,
     pub group: bool,
+    /// How many people were on a group call, this account counted once, from the entry's own
+    /// record; `None` for a one-to-one call and for a group call whose record never named who
+    /// took part. The Calls page's history row is where it is drawn.
+    pub participants: Option<u32>,
 }
 
 impl Entry {
@@ -37,12 +42,14 @@ impl Entry {
                 status,
                 duration,
                 group,
+                participants,
             } => Some(Self {
                 from_me: message.from_me,
                 video,
                 status,
                 duration,
                 group,
+                participants,
             }),
             _ => None,
         }
@@ -154,12 +161,22 @@ pub fn rows(calls: &[Message]) -> Vec<Vec<&Message>> {
 fn visible_calls(app: &App) -> Vec<Message> {
     app.call_log
         .iter()
-        .filter(|message| {
-            app.chat(&message.chat)
-                .is_none_or(|chat| !chat.locked || app.locked_folder_open())
-        })
+        .filter(|message| call_is_visible(app, message))
         .cloned()
         .collect()
+}
+
+fn call_is_visible(app: &App, message: &Message) -> bool {
+    app.chat(&message.chat)
+        .is_none_or(|chat| !chat.locked || app.locked_folder_open())
+}
+
+pub(super) fn has_visible_calls(app: &App) -> bool {
+    app.call_log_loaded
+        && app
+            .call_log
+            .iter()
+            .any(|message| call_is_visible(app, message))
 }
 
 /// The name a row of the history goes by: its chat's, or "Call link" for
@@ -268,7 +285,7 @@ fn history(app: &mut App, ui: &mut egui::Ui) {
 
 /// Stable id of a call filter chip, for tests.
 pub fn filter_chip_id(filter: CallFilter) -> egui::Id {
-    egui::Id::new(("call-filter", filter as u8))
+    egui::Id::unique(("call-filter", filter as u8))
 }
 
 /// The chips under the Calls page's search field, drawn as the chat list's
@@ -278,7 +295,9 @@ pub fn filter_chip_id(filter: CallFilter) -> egui::Id {
 pub fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    // Mirrored, the chips start at the right, as the chat list's do.
+    let rtl = super::mirror::rtl(ui.ctx());
+    super::mirror::horizontal(ui, rtl, |ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
         for filter in CallFilter::EVERY {
             let selected = app.call_filter == filter;
@@ -304,7 +323,7 @@ pub fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
 
 /// Stable id of a history row, for tests.
 pub fn row_id(chat: &str, message: &str) -> egui::Id {
-    egui::Id::new(("call-row", chat, message))
+    egui::Id::unique(("call-row", chat, message))
 }
 
 /// One history row, as WhatsApp draws it: the person, a count when calls
@@ -312,6 +331,10 @@ pub fn row_id(chat: &str, message: &str) -> egui::Id {
 /// button to call back the same way. A click opens the chat beside the
 /// list at that call.
 fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut Vec<Action>) {
+    super::mirror::row(ui, |ui| history_row_ltr(app, ui, row, actions))
+}
+
+fn history_row_ltr(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut Vec<Action>) {
     let message = &row[0];
     let Some(entry) = Entry::of(message) else {
         return;
@@ -345,11 +368,12 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
         label = format!("{label} ({})", row.len());
     }
     let summary = summary(&entry, locale);
+    let (kind, detail) = summary_parts(&entry, locale);
     let stamp = crate::util::chat_stamp(locale, message.timestamp);
     let spoken = format!("{label}, {summary}, {stamp}");
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
+            egui::Role::Button,
             ui.is_enabled(),
             selected,
             spoken.as_str(),
@@ -372,6 +396,8 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
         == crate::model::ChatKind::Group
         && crate::calls::group_calls_enabled();
     if !link && (!entry.group || group_chat) {
+        // Mirrored, the button sits, and answers, on the row's left.
+        let button_rect = super::mirror::place(ui, button_rect);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(button_rect)
@@ -382,16 +408,18 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
         } else {
             (Icon::Phone, gettext(locale, "Voice call"))
         };
-        if theme::icon_button(
-            &mut child,
-            icon,
-            18.0,
-            palette.secondary,
-            palette.text,
-            tooltip.as_ref(),
-        )
-        .clicked()
-        {
+        let clicked = super::mirror::kept(ui, || {
+            theme::icon_button(
+                &mut child,
+                icon,
+                18.0,
+                palette.secondary,
+                palette.text,
+                tooltip.as_ref(),
+            )
+            .clicked()
+        });
+        if clicked {
             actions.push(if entry.video {
                 Action::StartVideoCall(message.chat.clone())
             } else {
@@ -425,7 +453,7 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
     let right = button_rect.left() - 6.0;
     let stamp_galley = ui
         .painter()
-        .layout_no_wrap(stamp, theme::regular(11.5), palette.dim);
+        .bidi_layout_no_wrap(stamp, theme::regular(11.5), palette.dim);
     let name_top = rect.top() + 14.0;
     ui.painter().galley(
         pos2(right - stamp_galley.size().x, name_top + 2.0),
@@ -459,23 +487,86 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
             palette.accent
         },
     );
-    let detail = widgets::line(
+    paint_summary(
         ui,
-        &summary,
-        theme::regular(13.0),
-        palette.secondary,
+        &palette,
+        pos2(left + 21.0, rect.top() + 38.0),
         (right - left - 21.0).max(0.0),
-        1,
+        &summary,
+        &kind,
+        detail.as_deref(),
     );
-    detail.paint(ui, pos2(left + 21.0, rect.top() + 38.0), palette.secondary);
 }
 
-/// What a call was and how it went, on one line: "Video call · 12 min 34 s".
+/// What a call was and how it went, on one line: "Video call · 12 min 34 s", with how many
+/// people were on a group call once its record says: "Group video call · 12 min 34 s ·
+/// 4 participants".
 fn summary(entry: &Entry, locale: Locale) -> String {
-    match entry.detail(locale) {
-        Some(detail) => format!("{} · {detail}", entry.title(locale)),
-        None => entry.title(locale),
+    let (title, detail) = summary_parts(entry, locale);
+    match detail {
+        Some(detail) => format!("{title} · {detail}"),
+        None => title,
     }
+}
+
+/// [`summary`] in its two pieces: the call's kind, and how it went after the
+/// separator, its length or outcome and, for a group call, how many were on it.
+fn summary_parts(entry: &Entry, locale: Locale) -> (String, Option<String>) {
+    let count = entry.participants.map(|count| participants(locale, count));
+    let detail = match (entry.detail(locale), count) {
+        (Some(detail), Some(count)) => Some(format!("{detail} · {count}")),
+        (detail, count) => detail.or(count),
+    };
+    (entry.title(locale), detail)
+}
+
+/// Draws a history row's summary at `at`, in `width`. A row too narrow for
+/// the whole line cuts the kind of call short and keeps what follows it whole:
+/// how long a call was is what its row is read for (#1162).
+fn paint_summary(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    at: egui::Pos2,
+    width: f32,
+    summary: &str,
+    kind: &str,
+    detail: Option<&str>,
+) {
+    let font = theme::regular(13.0);
+    let measure = |text: &str| {
+        ui.painter()
+            .bidi_layout_no_wrap(text.to_owned(), font.clone(), palette.secondary)
+            .size()
+            .x
+    };
+    let line =
+        |text: &str, width: f32| widgets::line(ui, text, font.clone(), palette.secondary, width, 1);
+    // Right-to-left text stays one line, laid out in its own order, and so
+    // does a row with no room for the kind but its ellipsis.
+    let split = detail.filter(|detail| {
+        !summary.chars().any(crate::bidi::is_strong_rtl)
+            && measure(summary) > width
+            && measure(&format!("· {detail}")) + measure(" ") + measure("…") <= width
+    });
+    let Some(detail) = split else {
+        line(summary, width).paint(ui, at, palette.secondary);
+        return;
+    };
+    let detail = line(&format!("· {detail}"), width);
+    let space = measure(" ");
+    let room = width - detail.galley.size().x - space;
+    let kind = line(kind, room);
+    kind.paint(ui, at, palette.secondary);
+    detail.paint(
+        ui,
+        pos2(at.x + kind.galley.size().x + space, at.y),
+        palette.secondary,
+    );
+}
+
+/// How many people were on a call, in this language's own plural form.
+fn participants(locale: Locale, count: u32) -> String {
+    ngettext(locale, "{} participant", "{} participants", count).replace("{}", &count.to_string())
 }
 
 /// How many people the new-call list offers as frequently contacted.
@@ -554,8 +645,8 @@ fn new_call_list(app: &mut App, ui: &mut egui::Ui) {
                 section(ui, &palette, &gettext(app.locale, "All contacts"));
             }
             for contact in &contacts {
-                ui.push_id(&contact.id, |ui| {
-                    person(app, ui, &contact.id, &mut actions);
+                ui.push_id(contact, |ui| {
+                    person(app, ui, contact, &mut actions);
                 });
             }
             ui.add_space(12.0);
@@ -677,15 +768,16 @@ fn start(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(18.0);
         ui.set_max_width(360.0);
         ui.add(
-            egui::Label::new(
+            crate::bidi::label_widget(
+                ui,
                 egui::RichText::new(gettext(
                     locale,
                     "Call one person by voice or video, or choose a call in the list to see it.",
                 ))
                 .font(theme::regular(13.5))
                 .color(palette.secondary),
+                egui::TextWrapMode::Wrap,
             )
-            .wrap()
             .selectable(false),
         );
     });
@@ -711,6 +803,7 @@ mod tests {
                 status,
                 duration: 0,
                 group: false,
+                participants: None,
             },
             status: crate::model::Delivery::None,
             delivered_at: None,
@@ -930,7 +1023,169 @@ mod tests {
             status,
             duration: 0,
             group: false,
+            participants: None,
         }
+    }
+
+    /// Every word one frame of the history drew, in a list 400 points wide.
+    fn drawn_rows(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        drawn_lines(app, ctx, 400.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// Every line one frame of the history drew, in a list `width` points
+    /// wide, each with the width it was drawn at. A galley keeps its whole
+    /// text when its end is cut off, so a line's width is what tells.
+    fn drawn_lines(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<(String, f32)> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.galley.size().x));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0))),
+                ..Default::default()
+            },
+            |ui| list(app, ui),
+        );
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// How wide `text` is in a history row's font, laid out whole.
+    fn whole_width(ctx: &egui::Context, text: &str) -> f32 {
+        let mut width = 0.0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui
+                .painter()
+                .bidi_layout_no_wrap(
+                    text.to_owned(),
+                    crate::theme::regular(13.0),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x;
+        });
+        output.textures_delta.clear();
+        width
+    }
+
+    fn group_entry(chat: &str, id: &str, count: Option<u32>) -> Message {
+        let mut message = call(chat, id, true, 60, CallStatus::Answered);
+        message.content = Content::Call {
+            video: true,
+            status: CallStatus::Answered,
+            duration: 754,
+            group: true,
+            participants: count,
+        };
+        message
+    }
+
+    /// A group call's history row says how many people were on it, as the rest of the summary
+    /// is, and a one-to-one row says nothing of the kind. The 400-point list has no room for
+    /// the whole line, so the count comes after a kind cut short.
+    #[test]
+    fn a_groups_history_row_says_how_many_were_on_the_call() {
+        let (_directory, mut app, ctx) = calls_app();
+        let group = "120363000000000009@g.us";
+        app.call_log.insert(0, group_entry(group, "g", Some(4)));
+        frame(&mut app, &ctx, vec![]);
+        let drawn = drawn_rows(&mut app, &ctx);
+        let counted: Vec<&String> = drawn
+            .iter()
+            .filter(|text| text.contains("participant"))
+            .collect();
+        assert_eq!(
+            counted,
+            ["· 12 min 34 s · 4 participants"],
+            "only the group's row is counted: {drawn:?}"
+        );
+        // The one-to-one rows the same list holds keep to what they said before.
+        assert!(
+            drawn.iter().any(|text| text == "Missed voice call"),
+            "{drawn:?}"
+        );
+        assert!(drawn.iter().any(|text| text == "Voice call"), "{drawn:?}");
+    }
+
+    /// A row too narrow for its whole summary cuts the kind of call short and keeps how long the
+    /// call was, with everyone on it, whole (#1162).
+    #[test]
+    fn a_narrow_history_row_keeps_how_long_the_call_was() {
+        let (_directory, mut app, ctx) = calls_app();
+        let group = "120363000000000009@g.us";
+        app.call_log.insert(0, group_entry(group, "g", Some(4)));
+        frame(&mut app, &ctx, vec![]);
+        let drawn = drawn_lines(&mut app, &ctx, 400.0);
+        let drawn_width = |text: &str| {
+            drawn
+                .iter()
+                .find(|(drawn, _)| drawn == text)
+                .map(|(_, width)| *width)
+        };
+        let rest = "· 12 min 34 s · 4 participants";
+        let rest_width = drawn_width(rest).expect("the length and the count are drawn");
+        assert!(
+            (rest_width - whole_width(&ctx, rest)).abs() < 0.5,
+            "they are drawn whole, {rest_width} of {}: {drawn:?}",
+            whole_width(&ctx, rest)
+        );
+        let kind = drawn_width("Group video call").expect("the kind is drawn");
+        assert!(
+            kind < whole_width(&ctx, "Group video call") - 1.0,
+            "the kind of call gives way: {drawn:?}"
+        );
+    }
+
+    /// The count is a plural message of its own, so one person reads as one and the rest as many,
+    /// and it follows the call whether or not anyone answered.
+    #[test]
+    fn a_rows_count_reads_as_one_or_as_many() {
+        let locale = Locale::default();
+        let mut alone = entry(true, false, CallStatus::Answered);
+        alone.group = true;
+        alone.participants = Some(1);
+        assert_eq!(summary(&alone, locale), "Group voice call · 1 participant");
+        let many = Entry {
+            participants: Some(12),
+            ..alone
+        };
+        assert_eq!(summary(&many, locale), "Group voice call · 12 participants");
+        let missed = Entry {
+            from_me: false,
+            status: CallStatus::Missed,
+            participants: Some(3),
+            ..alone
+        };
+        assert_eq!(
+            summary(&missed, locale),
+            "Missed group voice call · 3 participants",
+            "the title already says it went unanswered, and the count still stands"
+        );
+    }
+
+    /// A group call whose record names nobody, and one filed before a count was kept, reads as it
+    /// did before there was one: the title, then how the call went.
+    #[test]
+    fn a_group_row_without_a_count_says_only_what_it_used_to() {
+        let locale = Locale::default();
+        let mut older = entry(true, true, CallStatus::Answered);
+        older.group = true;
+        older.duration = 754;
+        assert_eq!(older.participants, None);
+        assert_eq!(summary(&older, locale), "Group video call · 12 min 34 s");
     }
 
     #[test]
@@ -961,5 +1216,16 @@ mod tests {
         assert_eq!(missed.detail(locale), None, "the title already says it");
         let refused = entry(true, false, CallStatus::NoAnswer);
         assert_eq!(refused.detail(locale).as_deref(), Some("No answer"));
+    }
+
+    /// The count comes off the message, so a row shows what the entry that was filed holds.
+    #[test]
+    fn a_row_reads_the_count_off_the_entry_it_lists() {
+        let message = group_entry("120363000000000009@g.us", "g", Some(4));
+        let entry = Entry::of(&message).expect("a call entry");
+        assert_eq!(entry.participants, Some(4));
+        assert!(entry.group);
+        let one_to_one = call(ADA, "1", true, 60, CallStatus::Answered);
+        assert_eq!(Entry::of(&one_to_one).unwrap().participants, None);
     }
 }

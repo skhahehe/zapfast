@@ -8,10 +8,14 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
-    Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, MediaItem, Message,
+    Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, Media, MediaItem,
+    Message, StatusUpdate,
 };
 
+mod broadcast_lists;
+pub use broadcast_lists::Adopted;
 mod calls;
+pub mod chat_export;
 pub use calls::CALL_LOG_LIMIT;
 mod drafts;
 mod encryption;
@@ -23,10 +27,14 @@ pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
 mod pins;
 pub use pins::{Pinned, Pinner};
 mod polls;
+#[cfg(test)]
+mod read_bench;
 mod receipts;
 mod reconcile;
 #[cfg(test)]
 mod reconcile_tests;
+#[cfg(test)]
+mod shared_tests;
 mod stars;
 mod stickers;
 pub use polls::PollVote;
@@ -40,6 +48,8 @@ pub struct Removed {
     pub existed: bool,
     /// Attachment paths the removed messages pointed at.
     pub media: Vec<PathBuf>,
+    /// Whether starred messages survived the clear in the archive.
+    pub kept_starred: bool,
 }
 
 /// Recent phone sticker metadata, last-used time, and optional local file.
@@ -64,6 +74,52 @@ pub struct Archive {
 }
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
+
+/// Writes that commit together, or not at all.
+///
+/// Batches nest. The outermost one is the transaction; inside another it is
+/// a savepoint, so a step that fails rolls back alone and the writes around
+/// it still commit, as when each step committed on its own. Dropped without
+/// `commit`, it rolls back its own writes.
+pub(crate) struct Batch<'a> {
+    connection: &'a Connection,
+    open: bool,
+}
+
+impl<'a> Batch<'a> {
+    pub(crate) fn begin(connection: &'a Connection) -> Result<Self> {
+        connection.execute_batch("SAVEPOINT batch")?;
+        Ok(Self {
+            connection,
+            open: true,
+        })
+    }
+
+    /// A failed commit rolls back, as rusqlite's own transaction does.
+    pub(crate) fn commit(mut self) -> Result<()> {
+        self.connection.execute_batch("RELEASE batch")?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self
+                .connection
+                .execute_batch("ROLLBACK TO batch; RELEASE batch");
+        }
+    }
+}
+
+impl std::ops::Deref for Batch<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.connection
+    }
+}
 
 /// Marks an archived photo whose clip is known as a motion photo. Only the
 /// photo's own sender can give it a clip.
@@ -102,6 +158,11 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (chat, id)
 );
 CREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat, timestamp);
+CREATE TABLE IF NOT EXISTS cleared_calls (
+    chat TEXT NOT NULL,
+    id TEXT NOT NULL,
+    PRIMARY KEY (chat, id)
+);
 CREATE TABLE IF NOT EXISTS motion_clips (
     chat TEXT NOT NULL,
     parent TEXT NOT NULL,
@@ -121,13 +182,31 @@ CREATE TABLE IF NOT EXISTS contacts (
     full_name TEXT,
     push_name TEXT
 );
+-- Status (story) updates of the account, kept for their 24-hour life.
+-- `raw` is the post's own protobuf, kept so its picture can be downloaded
+-- again while the post is live.
+CREATE TABLE IF NOT EXISTS statuses (
+    id TEXT PRIMARY KEY,
+    sender TEXT NOT NULL,
+    sender_name TEXT,
+    timestamp INTEGER NOT NULL,
+    from_me INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL,
+    background INTEGER,
+    viewed INTEGER NOT NULL DEFAULT 0,
+    raw BLOB,
+    download_failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS statuses_by_sender_time ON statuses (sender, timestamp);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS chat_removals (
     chat TEXT PRIMARY KEY,
-    through INTEGER NOT NULL
+    through INTEGER NOT NULL,
+    muted_until INTEGER,
+    mute_updated_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS message_removals (
     account TEXT NOT NULL DEFAULT '',
@@ -170,6 +249,34 @@ END;
 -- One person can be both a privacy id and a phone number; merging the two
 -- looks receipts up by recipient, and the primary key cannot serve that.
 CREATE INDEX IF NOT EXISTS group_receipts_by_recipient ON group_receipts (recipient);
+-- An edit goes out under an id of its own, which its receipts may name.
+CREATE TABLE IF NOT EXISTS edit_ids (
+    chat TEXT NOT NULL,
+    edit TEXT NOT NULL,
+    id TEXT NOT NULL,
+    PRIMARY KEY (chat, edit)
+);
+-- Deleting a message looks its edits up by the message.
+CREATE INDEX IF NOT EXISTS edit_ids_by_message ON edit_ids (chat, id);
+CREATE TRIGGER IF NOT EXISTS delete_edit_ids AFTER DELETE ON messages BEGIN
+    DELETE FROM edit_ids WHERE chat = OLD.chat AND id = OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS communities (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    participant_count INTEGER
+);
+CREATE TABLE IF NOT EXISTS community_subgroups (
+    community_id TEXT NOT NULL,
+    subgroup_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    participant_count INTEGER,
+    is_default_sub_group INTEGER NOT NULL DEFAULT 0,
+    is_general_chat INTEGER NOT NULL DEFAULT 0,
+    is_hidden_group INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (community_id, subgroup_id)
+);
 ";
 
 const CHAT_COLUMNS: &str =
@@ -179,7 +286,67 @@ const CHAT_COLUMNS: &str =
                     c.notification_sound, c.marked_unread,
                     (SELECT f.position FROM favorites f WHERE f.chat = c.id), c.left,
                     c.info_locked, c.group_admin, c.group_description, c.voice_speed,
-                    c.group_settings";
+                    c.group_settings, c.parent_group_jid,
+                    (c.is_parent_group != 0 OR EXISTS(SELECT 1 FROM communities cm WHERE cm.id = c.id)),
+                    c.is_default_sub_group";
+
+/// The indexes `Archive::unread_mention` reads. They name columns that
+/// `MIGRATIONS` adds, so they are created after it.
+const UNREAD_MENTION_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS messages_incoming ON messages (chat, from_me, timestamp, id);
+CREATE INDEX IF NOT EXISTS messages_mentioning ON messages (chat, timestamp)
+    WHERE mentions <> '[]' AND from_me = 0;
+";
+
+/// Which of the info panel's lists a message may belong to: `media`,
+/// `document`, `link`, or NULL for none. A text row counts as a link only with
+/// a preview or an address that names its scheme or starts with `www.`:
+/// finding a bare domain the way the bubble underlines it would parse every
+/// text row of a long chat on the worker thread, so a bare domain without a
+/// preview is not listed.
+///
+/// Every write to the table evaluates it, so it matches the stored text, whose
+/// first key is always the kind, instead of parsing it with `json_extract`.
+///
+/// SQLite uses `messages_shared` only for this exact expression. Changing it
+/// needs a new index name, since `IF NOT EXISTS` keeps the old one.
+const SHARED_KIND: &str = r#"CASE substr(content, 1, 14)
+    WHEN '{"kind":"image' THEN 'media'
+    WHEN '{"kind":"video' THEN 'media'
+    WHEN '{"kind":"docum' THEN 'document'
+    WHEN '{"kind":"text"' THEN CASE WHEN content LIKE '%"preview":{%'
+        OR content LIKE '%http://%'
+        OR content LIKE '%https://%'
+        OR content LIKE '%www.%' THEN 'link' END
+END"#;
+
+/// Creates the index `Archive::media_docs_links` reads, so opening the info
+/// panel does not parse every message of a long chat.
+fn create_shared_index(connection: &Connection) -> Result<()> {
+    connection.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS messages_shared ON messages (chat, {SHARED_KIND}, timestamp)
+         WHERE {SHARED_KIND} IS NOT NULL;"
+    ))
+}
+
+/// The second of a chat's `?2 + 1`th newest incoming message, from the index
+/// alone.
+const UNREAD_WINDOW_START: &str = "SELECT timestamp FROM messages INDEXED BY messages_incoming
+     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
+     ORDER BY timestamp DESC LIMIT 1 OFFSET ?2";
+
+/// How many of a chat's incoming messages are newer than second `?2`.
+const UNREAD_NEWER_THAN: &str = "SELECT COUNT(*) FROM messages INDEXED BY messages_incoming
+     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%' AND timestamp > ?2";
+
+/// A chat's incoming messages from second `?2` on that mention someone,
+/// oldest first.
+const UNREAD_MENTIONING: &str = "SELECT id, mentions, timestamp,
+            COALESCE(history_order, 9223372036854775807), rowid
+     FROM messages INDEXED BY messages_mentioning
+     WHERE chat = ?1 AND from_me = 0 AND mentions <> '[]'
+       AND id NOT LIKE 'zapfast-timer-%' AND timestamp >= ?2
+     ORDER BY timestamp, 4, rowid";
 
 /// Adds columns introduced after the initial schema when missing.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
@@ -194,6 +361,9 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "account",
         "TEXT NOT NULL DEFAULT ''",
     ),
+    // A removed chat keeps its mute so it stays quiet when someone writes again.
+    ("chat_removals", "muted_until", "INTEGER"),
+    ("chat_removals", "mute_updated_at", "INTEGER"),
     ("messages", "history_order", "INTEGER"),
     ("messages", "thumbnail", "BLOB"),
     ("messages", "mentions", "TEXT NOT NULL DEFAULT '[]'"),
@@ -228,7 +398,77 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     // A group's permissions and admins as JSON; NULL until its metadata says.
     ("chats", "group_settings", "TEXT"),
     ("contacts", "first_name", "TEXT"),
+    // Whether the phone's address book saved the contact, for status audiences.
+    ("contacts", "saved", "INTEGER NOT NULL DEFAULT 0"),
+    // Set while a contact is deleted: history from before still names them.
+    ("contacts", "removed", "INTEGER NOT NULL DEFAULT 0"),
+    // A status's own protobuf, so its picture can be downloaded again, and
+    // whether the last download failed.
+    ("statuses", "raw", "BLOB"),
+    ("statuses", "download_failed", "INTEGER NOT NULL DEFAULT 0"),
+    // The broadcast list a received message came through, for its receipts.
+    ("messages", "broadcast_list", "TEXT"),
+    // WhatsApp Community hierarchy metadata on group chats.
+    ("chats", "parent_group_jid", "TEXT"),
+    ("chats", "is_parent_group", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "chats",
+        "is_default_sub_group",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
 ];
+
+/// The chat WhatsApp sends status updates in, under which the archive keeps
+/// the deletion barriers of those taken back.
+pub(crate) const STATUS_CHAT: &str = "status@broadcast";
+
+/// One copy of a message that a merge meets twice, as stored.
+struct MessageCopy {
+    chat: String,
+    json: String,
+    /// What this build reads `json` as; `None` for content a newer build
+    /// wrote that it cannot read.
+    content: Option<Content>,
+    edited: bool,
+    reactions: Vec<crate::model::Reaction>,
+}
+
+impl MessageCopy {
+    fn new(chat: &str, json: String, edited: bool, reactions: &str) -> Self {
+        Self {
+            chat: chat.to_owned(),
+            content: serde_json::from_str(&json).ok(),
+            json,
+            edited,
+            reactions: serde_json::from_str(reactions).unwrap_or_default(),
+        }
+    }
+}
+
+/// How a merge settles the reactions of a message it meets twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reactions {
+    /// As the upsert left them: the kept row's, or the other copy's when
+    /// the kept row has none. A privacy-id merge keeps this rule.
+    Kept,
+    /// Both copies', one per person.
+    Both,
+}
+
+/// Whether a merge may replace this content with another copy's: an
+/// unsupported or unreadable placeholder, or a phone-only one other than
+/// view-once, which is the message's final state on a linked device.
+fn replaceable(content: &Content) -> bool {
+    matches!(
+        content,
+        Content::Unsupported { .. }
+            | Content::PhoneOnly {
+                view_once: false,
+                ..
+            }
+    )
+}
+
 const CHAT_JOIN: &str = "FROM chats c
              LEFT JOIN messages m ON m.chat = c.id AND m.rowid = (
                  SELECT rowid FROM messages WHERE chat = c.id ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC LIMIT 1
@@ -243,6 +483,7 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
             });
             Some(LastMessage {
                 labelled: content.labelled(),
+                missed_call: content.is_missed_call(),
                 from_me: row.get(8)?,
                 sender: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
                 sender_name: row.get(9)?,
@@ -289,6 +530,9 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         group_settings: row
             .get::<_, Option<String>>(27)?
             .and_then(|settings| serde_json::from_str(&settings).ok()),
+        parent_group_jid: row.get(28)?,
+        is_parent_group: row.get(29)?,
+        is_default_sub_group: row.get(30)?,
     })
 }
 
@@ -299,32 +543,72 @@ const SEARCH_COLUMNS: &str = "chat, id, sender, sender_name, from_me, timestamp,
 /// never drawn.
 const BARE_COLUMNS: &str = "chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, NULL AS thumbnail, mentions, forwarded, delivered_at, read_at, history_order";
 
-/// The lowercased text a search matches: text, captions, file names, poll
-/// questions, contact names and places, one per line.
-/// `Content::text_matching` previews from the same fields.
-const SEARCHED_TEXT: &str = "lower(
+/// The text a search looks in: text, captions, file names, poll questions,
+/// contact names and places, one per line. `Content::text_matching` previews
+/// from the same fields.
+const SEARCHED_TEXT: &str = "(
     coalesce(json_extract(content, '$.text'), '') || char(10) ||
     coalesce(json_extract(content, '$.caption'), '') || char(10) ||
     coalesce(json_extract(content, '$.file_name'), '') || char(10) ||
+    coalesce(json_extract(content, '$.card.document.file_name'), '') || char(10) ||
     coalesce(json_extract(content, '$.question'), '') || char(10) ||
     coalesce(json_extract(content, '$.display_name'), '') || char(10) ||
     coalesce(json_extract(content, '$.name'), '')
 )";
 
-/// A `LIKE` pattern that finds `needle` anywhere, with its wildcards taken
-/// as text, or `None` for a blank needle.
-fn search_pattern(needle: &str) -> Option<String> {
+/// Lets the archive's SQL call `holds_words(text, words)`: whether `text`,
+/// folded by [`crate::util::search_key`], holds every one of `words`, from
+/// [`search_words`]. "voce" finds "Você" in the archive as it does in the
+/// chat list.
+fn register_holds_words(connection: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    connection.create_scalar_function(
+        "holds_words",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let argument = |index| {
+                context
+                    .get_raw(index)
+                    .as_str_or_null()
+                    .map_err(|error| rusqlite::Error::UserFunctionError(error.into()))
+            };
+            let (Some(text), Some(words)) = (argument(0)?, argument(1)?) else {
+                return Ok(false);
+            };
+            let mut key = crate::util::search_key(text);
+            // Only a phrase holds a space, and the text may put more than one,
+            // or a line break, between the same words.
+            if words.contains(' ') {
+                key = key.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            Ok(words.split('\n').all(|word| key.contains(word)))
+        },
+    )
+}
+
+/// The words of `needle`, folded as the searched text is, one per line, or
+/// `None` for a blank needle.
+fn search_words(needle: &str) -> Option<String> {
     let needle = needle.trim();
     (!needle.is_empty()).then(|| {
-        format!(
-            "%{}%",
-            needle
-                .to_lowercase()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        )
+        let words = crate::util::search_terms(needle);
+        // A lone accent folds to nothing; kept as typed, it matches nothing
+        // rather than every message.
+        if words.is_empty() {
+            needle.to_owned()
+        } else {
+            words.join("\n")
+        }
     })
+}
+
+/// The whole of `needle` as one phrase, folded as the searched text is, its
+/// words one space apart, or `None` for a single word.
+fn search_phrase(needle: &str) -> Option<String> {
+    let key = crate::util::search_key(needle);
+    let words: Vec<&str> = key.split_whitespace().collect();
+    (words.len() > 1).then(|| words.join(" "))
 }
 
 /// A message from a row of [`SEARCH_COLUMNS`].
@@ -413,6 +697,9 @@ pub const GALLERY_PAGE: usize = 200;
 /// `meta` keys for the phone's "Keep chats archived" and when it changed.
 const UNARCHIVE_CHATS: &str = "unarchive_chats";
 const UNARCHIVE_CHATS_AT: &str = "unarchive_chats_at";
+/// `meta` keys for the phone's "Disable link previews" and when it changed.
+const LINK_PREVIEWS_DISABLED: &str = "link_previews_disabled";
+const LINK_PREVIEWS_DISABLED_AT: &str = "link_previews_disabled_at";
 
 impl Archive {
     /// Unlocks the on-disk archive with its OS keyring key, migrating plaintext
@@ -426,12 +713,55 @@ impl Archive {
         Ok(Self::prepare(encryption::open(path, key)?)?)
     }
 
+    /// An encrypted archive with a fixture key, for tests and benchmarks that
+    /// must write what a real one writes.
+    #[cfg(test)]
+    pub(crate) fn open_encrypted_for_test(path: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
+        Self::open_with_key(path, key)
+    }
+
+    /// Starts writes that commit together at `end_batch`, for a caller that
+    /// cannot hold a `Batch` across its work. Each call must be paired with
+    /// one `end_batch`. Batches opened meanwhile nest inside it.
+    pub fn begin_batch(&self) -> Result<()> {
+        self.connection.execute_batch("SAVEPOINT outer_batch")
+    }
+
+    /// Commits the writes since `begin_batch`. When the commit fails, they
+    /// roll back, so no transaction is left open.
+    pub fn end_batch(&self) -> Result<()> {
+        if let Err(error) = self.connection.execute_batch("RELEASE outer_batch") {
+            let _ = self
+                .connection
+                .execute_batch("ROLLBACK TO outer_batch; RELEASE outer_batch");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Whether writes made now may still roll back with an open batch.
+    pub fn in_batch(&self) -> bool {
+        !self.connection.is_autocommit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_batch_for_test(&self) -> bool {
+        self.in_batch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_messages_for_test(&self) -> Result<i64> {
+        self.connection
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+    }
+
     pub fn in_memory() -> Result<Self> {
         Self::prepare(Connection::open_in_memory()?)
     }
 
     fn prepare(connection: Connection) -> Result<Self> {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        register_holds_words(&connection)?;
         connection.execute_batch(SCHEMA)?;
         connection.execute_batch(labels::SCHEMA)?;
         connection.execute_batch(polls::SCHEMA)?;
@@ -451,16 +781,32 @@ impl Archive {
                 ))?;
             }
         }
+        connection.execute_batch(broadcast_lists::INDEX)?;
+        connection.execute_batch(UNREAD_MENTION_INDEXES)?;
+        create_shared_index(&connection)?;
         favorites::adopt_local_marks(&connection)?;
         Self::prune_receipts(&connection)?;
         Ok(Self { connection })
     }
 
-    /// Creates a chat or replaces a phone-number title with a better name.
+    /// Creates a chat or replaces a phone-number title with a better name. A
+    /// chat removed while muted takes that mute back when its row returns,
+    /// unless the arriving snapshot carries a newer state of its own.
     pub fn upsert_chat(&self, chat: &Chat) -> Result<()> {
         self.connection.execute(
-            "INSERT INTO chats (id, name, kind, last_activity, unread, archived, pinned, muted_until, pinned_at, group_subject_known)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO chats (id, name, kind, last_activity, unread, archived, pinned,
+                muted_until, pinned_at, group_subject_known, mute_updated_at, is_parent_group)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                CASE
+                    WHEN (SELECT mute_updated_at FROM chat_removals WHERE chat = ?1) IS NOT NULL
+                        THEN (SELECT muted_until FROM chat_removals WHERE chat = ?1)
+                    WHEN ?8 IS NULL
+                        THEN (SELECT muted_until FROM chat_removals WHERE chat = ?1)
+                    ELSE ?8
+                END,
+                ?9, ?10,
+                (SELECT mute_updated_at FROM chat_removals WHERE chat = ?1),
+                EXISTS(SELECT 1 FROM communities WHERE id = ?1))
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 group_subject_known = excluded.group_subject_known,
@@ -468,7 +814,8 @@ impl Archive {
                 archived = CASE WHEN archive_updated_at IS NULL THEN excluded.archived ELSE archived END,
                 pinned = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned ELSE pinned END,
                 pinned_at = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned_at ELSE pinned_at END,
-                muted_until = CASE WHEN mute_updated_at IS NULL THEN excluded.muted_until ELSE muted_until END",
+                muted_until = CASE WHEN mute_updated_at IS NULL THEN excluded.muted_until ELSE muted_until END,
+                is_parent_group = MAX(is_parent_group, excluded.is_parent_group)",
             params![
                 chat.id,
                 chat.name,
@@ -485,10 +832,14 @@ impl Archive {
         Ok(())
     }
 
-    /// Inserts a chat row only when missing.
+    /// Inserts a chat row only when missing, muted as it was before its
+    /// removal if it was.
     pub fn ensure_chat(&self, id: &str, name: &str) -> Result<()> {
         self.connection.execute(
-            "INSERT OR IGNORE INTO chats (id, name, kind) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO chats (id, name, kind, muted_until, mute_updated_at)
+             VALUES (?1, ?2, ?3,
+                (SELECT muted_until FROM chat_removals WHERE chat = ?1),
+                (SELECT mute_updated_at FROM chat_removals WHERE chat = ?1))",
             params![id, name, kind_name(ChatKind::from_id(id))],
         )?;
         Ok(())
@@ -503,17 +854,19 @@ impl Archive {
         Ok(())
     }
 
-    /// Updates group subject, members, and posting permission.
+    /// Updates group subject, members, and posting permission. Returns whether
+    /// the subject renamed something in the cached communities.
     pub fn set_group_info(
         &self,
         id: &str,
         name: Option<&str>,
         participants: &[String],
         read_only: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Incomplete metadata must not erase a subject learned from history.
         // Keep unresolved subjects eligible for another metadata request.
         let name = name.filter(|name| !name.trim().is_empty());
+        let batch = Batch::begin(&self.connection)?;
         self.connection.execute(
             "UPDATE chats SET name = COALESCE(?2, name), participants = ?3, read_only = ?4,
                 group_subject_known = CASE WHEN ?2 IS NOT NULL THEN 1 ELSE group_subject_known END
@@ -525,7 +878,27 @@ impl Archive {
                 read_only
             ],
         )?;
-        Ok(())
+        let renamed = match name {
+            Some(name) => self.rename_in_communities(id, name)?,
+            None => false,
+        };
+        batch.commit()?;
+        Ok(renamed)
+    }
+
+    /// Gives a renamed group its new name in the cached communities, whether
+    /// it is one of a community's groups or the community itself. Returns
+    /// whether it had another name there; one that did not writes nothing.
+    fn rename_in_communities(&self, id: &str, name: &str) -> Result<bool> {
+        let groups = self.connection.execute(
+            "UPDATE community_subgroups SET name = ?2 WHERE subgroup_id = ?1 AND name != ?2",
+            params![id, name],
+        )?;
+        let communities = self.connection.execute(
+            "UPDATE communities SET name = ?2 WHERE id = ?1 AND name != ?2",
+            params![id, name],
+        )?;
+        Ok(groups + communities > 0)
     }
 
     /// Stores a fetched description, keeping an empty value distinct from
@@ -541,6 +914,193 @@ impl Archive {
             params![id, description],
         )?;
         Ok(())
+    }
+
+    /// Records a group's community parent and role flags from group metadata.
+    pub fn set_group_community_meta(
+        &self,
+        id: &str,
+        parent_group_jid: Option<&str>,
+        is_parent_group: bool,
+        is_default_sub_group: bool,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE chats
+             SET parent_group_jid = ?2, is_parent_group = ?3, is_default_sub_group = ?4
+             WHERE id = ?1",
+            params![id, parent_group_jid, is_parent_group, is_default_sub_group],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces cached communities and subgroups inside a nestable savepoint,
+    /// propagating links onto existing chat rows.
+    ///
+    /// Each entry pairs a [`crate::model::CommunityInfo`] with `subgroups_loaded`: when
+    /// `false` (transient `get_subgroups` error), that community's previously
+    /// cached subgroups and chat links are preserved; when `true`, its cached
+    /// subgroups and owned chat links are replaced (even if empty).
+    pub fn save_communities(
+        &self,
+        communities: &[(crate::model::CommunityInfo, bool)],
+    ) -> Result<()> {
+        let batch = Batch::begin(&self.connection)?;
+
+        // Snapshot previously cached communities and subgroups so failed
+        // subgroup lookups can preserve their prior rows and removed/refreshed
+        // communities can clean up stale links in `chats` without disturbing
+        // group-metadata links for communities outside this snapshot.
+        let prev_communities = self.communities()?;
+        let prev_ids: std::collections::HashSet<String> =
+            prev_communities.iter().map(|c| c.id.clone()).collect();
+        let prev_subgroups: std::collections::HashMap<
+            String,
+            Vec<crate::model::CommunitySubgroup>,
+        > = prev_communities
+            .into_iter()
+            .map(|c| (c.id, c.subgroups))
+            .collect();
+        let next_ids: std::collections::HashSet<&str> =
+            communities.iter().map(|(c, _)| c.id.as_str()).collect();
+
+        // Clear links for communities no longer present in the participating snapshot.
+        for old_id in &prev_ids {
+            if !next_ids.contains(old_id.as_str()) {
+                self.connection.execute(
+                    "UPDATE chats SET is_parent_group = 0 WHERE id = ?1",
+                    params![old_id],
+                )?;
+                self.connection.execute(
+                    "UPDATE chats
+                     SET parent_group_jid = NULL, is_default_sub_group = 0
+                     WHERE parent_group_jid = ?1",
+                    params![old_id],
+                )?;
+            }
+        }
+        // Reset chat links for communities whose subgroup list was freshly loaded.
+        for (community, subgroups_loaded) in communities {
+            if *subgroups_loaded {
+                self.connection.execute(
+                    "UPDATE chats
+                     SET parent_group_jid = NULL, is_default_sub_group = 0
+                     WHERE parent_group_jid = ?1",
+                    params![community.id],
+                )?;
+            }
+        }
+
+        self.connection
+            .execute("DELETE FROM community_subgroups", [])?;
+        self.connection.execute("DELETE FROM communities", [])?;
+        for (community, subgroups_loaded) in communities {
+            self.connection.execute(
+                "INSERT INTO communities (id, name, description, participant_count)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    community.id,
+                    community.name,
+                    community.description,
+                    community.participant_count,
+                ],
+            )?;
+            self.connection.execute(
+                "UPDATE chats SET is_parent_group = 1 WHERE id = ?1",
+                params![community.id],
+            )?;
+            let effective_subgroups: &[crate::model::CommunitySubgroup] = if *subgroups_loaded {
+                &community.subgroups
+            } else {
+                prev_subgroups
+                    .get(&community.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
+            for subgroup in effective_subgroups {
+                self.connection.execute(
+                    "INSERT INTO community_subgroups (
+                        community_id, subgroup_id, name, participant_count,
+                        is_default_sub_group, is_general_chat, is_hidden_group
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        community.id,
+                        subgroup.id,
+                        subgroup.name,
+                        subgroup.participant_count,
+                        subgroup.is_default_sub_group,
+                        subgroup.is_general_chat,
+                        subgroup.is_hidden_group,
+                    ],
+                )?;
+                if *subgroups_loaded {
+                    self.connection.execute(
+                        "UPDATE chats
+                         SET parent_group_jid = ?2, is_default_sub_group = ?3
+                         WHERE id = ?1",
+                        params![subgroup.id, community.id, subgroup.is_default_sub_group],
+                    )?;
+                }
+            }
+        }
+        batch.commit()?;
+        Ok(())
+    }
+
+    /// Whether `id` is a WhatsApp Community parent JID (cached in `communities`
+    /// or flagged as `is_parent_group` on `chats`). Used to route profile-picture
+    /// lookups through `ProfilePictureTarget::Community`.
+    pub fn is_community(&self, id: &str) -> bool {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM communities WHERE id = ?1
+                    UNION ALL
+                    SELECT 1 FROM chats WHERE id = ?1 AND is_parent_group = 1
+                )",
+                params![id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Loads cached communities with their subgroups, announcements first.
+    pub fn communities(&self) -> Result<Vec<crate::model::CommunityInfo>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT id, name, description, participant_count FROM communities ORDER BY name COLLATE NOCASE",
+        )?;
+        let mut communities: Vec<crate::model::CommunityInfo> = stmt
+            .query_map([], |row| {
+                Ok(crate::model::CommunityInfo {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    participant_count: row.get(3)?,
+                    subgroups: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut sub_stmt = self.connection.prepare(
+            "SELECT subgroup_id, name, participant_count, is_default_sub_group, is_general_chat, is_hidden_group
+             FROM community_subgroups
+             WHERE community_id = ?1
+             ORDER BY is_default_sub_group DESC, is_general_chat DESC, name COLLATE NOCASE",
+        )?;
+        for community in &mut communities {
+            community.subgroups = sub_stmt
+                .query_map(params![community.id], |row| {
+                    Ok(crate::model::CommunitySubgroup {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        participant_count: row.get(2)?,
+                        is_default_sub_group: row.get(3)?,
+                        is_general_chat: row.get(4)?,
+                        is_hidden_group: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>>>()?;
+        }
+        Ok(communities)
     }
 
     /// Records a group's permissions and admins, from its metadata or a
@@ -624,16 +1184,17 @@ impl Archive {
             .unwrap_or(false))
     }
 
-    pub fn rename_chat(&self, id: &str, name: &str) -> Result<()> {
+    /// Renames a chat. Returns whether that renamed something in the cached
+    /// communities too.
+    pub fn rename_chat(&self, id: &str, name: &str) -> Result<bool> {
+        let batch = Batch::begin(&self.connection)?;
         self.connection.execute(
             "UPDATE chats SET name = ?2, group_subject_known = 1 WHERE id = ?1",
             params![id, name],
         )?;
-        Ok(())
-    }
-
-    pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
-        self.set_archived_at(id, archived, jiff::Timestamp::now().as_millisecond())
+        let renamed = self.rename_in_communities(id, name)?;
+        batch.commit()?;
+        Ok(renamed)
     }
 
     /// Apply archive state in timestamp order, like pin and mute, so history
@@ -671,6 +1232,41 @@ impl Archive {
             params![id, sound],
         )?;
         Ok(())
+    }
+
+    /// Every chat with a notification sound of its own; an error if any of
+    /// them cannot be read.
+    pub fn chat_sounds(&self) -> Result<Vec<(String, crate::settings::NotificationSound)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, notification_sound FROM chats WHERE notification_sound IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut sounds = Vec::new();
+        for row in rows {
+            let (id, sound) = row?;
+            let sound = serde_json::from_str(&sound).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            sounds.push((id, sound));
+        }
+        Ok(sounds)
+    }
+
+    /// A chat's sound as a version this one does not know would save it.
+    #[cfg(test)]
+    pub(crate) fn set_unreadable_sound(&self, id: &str) {
+        self.connection
+            .execute(
+                "UPDATE chats SET notification_sound = '{\"later\":1}' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
     }
 
     /// A chat's own voice message speed; `None` follows Settings. Any other
@@ -714,6 +1310,18 @@ impl Archive {
         Ok(())
     }
 
+    /// Keeps a mute or unmute of a deleted chat with its removal, for when the
+    /// chat returns: a newer one than what is kept, and only while it is gone.
+    pub fn set_removed_muted_at(&self, id: &str, until: Option<i64>, timestamp: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE chat_removals SET muted_until = ?2, mute_updated_at = ?3 WHERE chat = ?1
+                AND NOT EXISTS(SELECT 1 FROM chats WHERE id = ?1)
+                AND (mute_updated_at IS NULL OR mute_updated_at <= ?3)",
+            params![id, until, timestamp],
+        )?;
+        Ok(())
+    }
+
     pub fn set_locked(&self, id: &str, locked: bool) -> Result<()> {
         self.set_locked_at(id, locked, jiff::Timestamp::now().as_millisecond())
     }
@@ -740,9 +1348,20 @@ impl Archive {
 
     /// Applies disappearing-message metadata unless a newer setting is stored.
     pub fn set_ephemeral(&self, id: &str, expiration: u32, setting_timestamp: i64) -> Result<bool> {
+        // The phone can report the setting time in milliseconds. Compare in
+        // seconds, including a millisecond time an older build stored, or that
+        // value outranks every later change.
+        let setting_timestamp = if setting_timestamp > 100_000_000_000 {
+            setting_timestamp / 1000
+        } else {
+            setting_timestamp
+        };
         Ok(self.connection.execute(
             "UPDATE chats SET ephemeral_expiration = ?2, ephemeral_setting_timestamp = ?3
-             WHERE id = ?1 AND (ephemeral_setting_timestamp IS NULL OR ephemeral_setting_timestamp <= ?3)",
+             WHERE id = ?1 AND (ephemeral_setting_timestamp IS NULL
+                 OR CASE WHEN ephemeral_setting_timestamp > 100000000000
+                     THEN ephemeral_setting_timestamp / 1000
+                     ELSE ephemeral_setting_timestamp END <= ?3)",
             params![id, expiration, setting_timestamp],
         )? > 0)
     }
@@ -760,12 +1379,33 @@ impl Archive {
     }
 
     pub fn mark_read(&self, id: &str) -> Result<()> {
+        let through = self
+            .latest_real_message_timestamp(id, i64::MAX)?
+            .unwrap_or(0);
         self.connection.execute(
             "UPDATE chats SET unread = 0, marked_unread = 0, pending_unread = NULL,
-             read_through = MAX(COALESCE(read_through, 0), last_activity) WHERE id = ?1",
-            params![id],
+             read_through = MAX(COALESCE(read_through, 0), ?2) WHERE id = ?1",
+            params![id, through],
         )?;
         Ok(())
+    }
+
+    /// A zero-unread history snapshot reads real messages through its activity
+    /// timestamp, but a protocol-only timer change is not a message position.
+    pub fn mark_history_read_through(&self, id: &str, activity: i64) -> Result<()> {
+        let through = self
+            .latest_real_message_timestamp(id, activity)?
+            .unwrap_or(0);
+        self.mark_read_through(id, through)
+    }
+
+    fn latest_real_message_timestamp(&self, id: &str, through: i64) -> Result<Option<i64>> {
+        self.connection.query_row(
+            "SELECT MAX(timestamp) FROM messages
+                 WHERE chat = ?1 AND id NOT LIKE 'zapfast-timer-%' AND timestamp <= ?2",
+            params![id, through],
+            |row| row.get(0),
+        )
     }
 
     /// A read on another device covers messages up to its position, not newer
@@ -774,7 +1414,7 @@ impl Archive {
         self.connection.execute(
             "UPDATE chats SET read_through = MAX(COALESCE(read_through, 0), ?2),
              unread = MIN(unread, (SELECT COUNT(*) FROM messages
-                 WHERE chat = ?1 AND from_me = 0
+                 WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
                  AND timestamp > MAX(COALESCE(read_through, 0), ?2))) WHERE id = ?1",
             params![id, timestamp],
         )?;
@@ -790,7 +1430,7 @@ impl Archive {
                  (SELECT timestamp FROM messages WHERE chat = ?1 AND id = ?2)),
              unread = MIN(unread, (SELECT COUNT(*) FROM messages m
                  JOIN messages boundary ON boundary.chat = m.chat AND boundary.id = ?2
-                 WHERE m.chat = ?1 AND m.from_me = 0
+                 WHERE m.chat = ?1 AND m.from_me = 0 AND m.id NOT LIKE 'zapfast-timer-%'
                  AND (m.timestamp > boundary.timestamp
                       OR (m.timestamp = boundary.timestamp AND
                           (COALESCE(m.history_order, 9223372036854775807), m.rowid) >
@@ -841,7 +1481,8 @@ impl Archive {
             return Ok(unread);
         };
         let remaining: u32 = self.connection.query_row(
-            "SELECT COUNT(*) FROM messages WHERE chat = ?1 AND from_me = 0 AND timestamp > ?2",
+            "SELECT COUNT(*) FROM messages WHERE chat = ?1 AND from_me = 0
+             AND id NOT LIKE 'zapfast-timer-%' AND timestamp > ?2",
             params![id, through],
             |row| row.get(0),
         )?;
@@ -946,7 +1587,7 @@ impl Archive {
     pub fn unread_incoming(&self, chat: &str, limit: u32) -> Result<Vec<(String, String)>> {
         let mut statement = self.connection.prepare(
             "SELECT id, sender FROM messages WHERE chat = ?1 AND from_me = 0
-             AND id NOT LIKE 'zapfast-call-%'
+             AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
              AND timestamp >= COALESCE((SELECT read_through FROM chats WHERE id = ?1), -1)
              ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC LIMIT ?2",
         )?;
@@ -1000,7 +1641,7 @@ impl Archive {
         sender: &str,
         raw: &[u8],
     ) -> Result<bool> {
-        if self.message_removed(chat, parent)? {
+        if self.message_gone(chat, parent)? {
             return Ok(false);
         }
         self.connection.execute(
@@ -1031,17 +1672,22 @@ impl Archive {
         let Some(mut message) = self.message(chat, id)? else {
             return Ok(false);
         };
-        if let Content::Image { motion, .. } = &mut message.content {
-            motion.get_or_insert_default().path = path.map(Path::to_path_buf);
-            return self.set_content(chat, id, &message.content, message.edited);
-        }
-        Ok(false)
+        let clip = match &mut message.content {
+            Content::Image { motion, .. } => motion.get_or_insert_default(),
+            Content::Sticker {
+                audio: Some(audio), ..
+            } => audio,
+            _ => return Ok(false),
+        };
+        clip.path = path.map(Path::to_path_buf);
+        self.set_content(chat, id, &message.content, message.edited)
     }
 
     /// Returns all recorded motion clip paths.
     pub fn motion_paths(&self) -> Result<Vec<(String, String, PathBuf)>> {
         let mut statement = self.connection.prepare(
-            "SELECT chat, id, json_extract(content, '$.motion.path') AS path
+            "SELECT chat, id, coalesce(json_extract(content, '$.motion.path'),
+                json_extract(content, '$.audio.path')) AS path
              FROM messages WHERE path IS NOT NULL",
         )?;
         let rows = statement.query_map([], |row| {
@@ -1058,7 +1704,8 @@ impl Archive {
     pub fn media_paths(&self) -> Result<Vec<(String, String, std::path::PathBuf)>> {
         let mut statement = self.connection.prepare(
             "SELECT chat, id, coalesce(json_extract(content, '$.media.path'),
-                 json_extract(content, '$.card.image.path')) AS path
+                 json_extract(content, '$.card.image.path'),
+                 json_extract(content, '$.card.document.media.path')) AS path
              FROM messages WHERE path IS NOT NULL",
         )?;
         let rows = statement.query_map([], |row| {
@@ -1092,7 +1739,7 @@ impl Archive {
     /// Stores a privacy id mapping and reconciles history already filed under
     /// the privacy id with the canonical phone-number chat.
     pub fn put_lid(&self, lid: &str, pn: &str) -> Result<bool> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = Batch::begin(&self.connection)?;
         let lid_chat = format!("{lid}@lid");
         let phone_chat = format!("{pn}@s.whatsapp.net");
         Self::merge_group_recipient(&transaction, &lid_chat, &phone_chat)?;
@@ -1102,9 +1749,32 @@ impl Archive {
             params![lid, pn],
         )?;
         self.connection.execute(
-            "INSERT INTO chat_removals (chat, through) SELECT ?2, through FROM chat_removals WHERE chat = ?1
-             ON CONFLICT(chat) DO UPDATE SET through = MAX(through, excluded.through)",
-            params![lid_chat, phone_chat])?;
+            "INSERT INTO chat_removals (chat, through, muted_until, mute_updated_at)
+             SELECT ?2, through, muted_until, mute_updated_at FROM chat_removals WHERE chat = ?1
+             ON CONFLICT(chat) DO UPDATE SET
+                through = MAX(through, excluded.through),
+                muted_until = CASE
+                    WHEN (excluded.muted_until IS NOT NULL OR excluded.mute_updated_at IS NOT NULL)
+                     AND ((chat_removals.muted_until IS NULL
+                           AND chat_removals.mute_updated_at IS NULL)
+                          OR (excluded.mute_updated_at IS NOT NULL
+                              AND (chat_removals.mute_updated_at IS NULL
+                                   OR excluded.mute_updated_at
+                                       > chat_removals.mute_updated_at)))
+                    THEN excluded.muted_until
+                    ELSE chat_removals.muted_until END,
+                mute_updated_at = CASE
+                    WHEN (excluded.muted_until IS NOT NULL OR excluded.mute_updated_at IS NOT NULL)
+                     AND ((chat_removals.muted_until IS NULL
+                           AND chat_removals.mute_updated_at IS NULL)
+                          OR (excluded.mute_updated_at IS NOT NULL
+                              AND (chat_removals.mute_updated_at IS NULL
+                                   OR excluded.mute_updated_at
+                                       > chat_removals.mute_updated_at)))
+                    THEN excluded.mute_updated_at
+                    ELSE chat_removals.mute_updated_at END",
+            params![lid_chat, phone_chat],
+        )?;
         self.connection.execute(
             "INSERT INTO message_removals (account, chat, id)
              SELECT account, chat, id FROM pending_message_removals WHERE confirmed = 1 AND chat IN (?1, ?2)
@@ -1139,6 +1809,11 @@ impl Archive {
             "DELETE FROM pending_message_removals WHERE chat = ?1",
             params![lid_chat],
         )?;
+        // Statuses filed under the privacy id join the phone-number poster.
+        self.connection.execute(
+            "UPDATE statuses SET sender = ?2 WHERE sender = ?1",
+            params![lid_chat, phone_chat],
+        )?;
         let removed = self.connection.execute(
             "DELETE FROM messages WHERE chat IN (?1, ?2) AND id IN
              (SELECT id FROM message_removals WHERE chat = ?1
@@ -1164,11 +1839,18 @@ impl Archive {
              FROM chats WHERE id = ?1",
             params![lid_chat, phone_chat],
         )?;
+        // Before the messages move: each chat counts its newest ones, which are
+        // the other chat's as well when both ids carried them.
+        let unread = self.unread_of_both(&lid_chat, &phone_chat)?;
+        let copies = self.duplicate_copies(&lid_chat, &phone_chat)?;
         transaction.execute(
-            "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
-             SELECT ?2, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
-             FROM messages WHERE chat = ?1 AND timestamp > COALESCE(
-                (SELECT through FROM chat_removals WHERE chat = ?2), -1)
+            "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order, broadcast_list)
+             SELECT ?2, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order, broadcast_list
+             FROM messages WHERE chat = ?1 AND (
+                timestamp > COALESCE((SELECT through FROM chat_removals WHERE chat = ?2), -1)
+                OR EXISTS (SELECT 1 FROM stars s
+                    WHERE s.chat = messages.chat AND s.id = messages.id AND s.starred = 1)
+             )
              ON CONFLICT(chat, id) DO UPDATE SET
                 content = CASE WHEN excluded.edited > messages.edited THEN excluded.content ELSE messages.content END,
                 sender_name = COALESCE(messages.sender_name, excluded.sender_name),
@@ -1183,10 +1865,18 @@ impl Archive {
                 forwarded = MAX(messages.forwarded, excluded.forwarded),
                 delivered_at = COALESCE(messages.delivered_at, excluded.delivered_at),
                 read_at = COALESCE(messages.read_at, excluded.read_at),
-                history_order = COALESCE(messages.history_order, excluded.history_order)",
+                history_order = COALESCE(messages.history_order, excluded.history_order),
+                broadcast_list = COALESCE(messages.broadcast_list, excluded.broadcast_list)",
+            params![lid_chat, phone_chat],
+        )?;
+        // Keep the old key too: the phone can replay a call under either id.
+        transaction.execute(
+            "INSERT OR IGNORE INTO cleared_calls (chat, id)
+             SELECT ?2, id FROM cleared_calls WHERE chat = ?1",
             params![lid_chat, phone_chat],
         )?;
         Self::move_message_metadata(&transaction, &lid_chat, &phone_chat)?;
+        self.settle_duplicates(&phone_chat, copies, Reactions::Kept)?;
         transaction.execute(
             "INSERT OR IGNORE INTO polls (chat, id, creator, secret) SELECT ?2, id, creator, secret FROM polls WHERE chat = ?1",
             params![lid_chat, phone_chat],
@@ -1248,7 +1938,7 @@ impl Archive {
             "UPDATE chats SET
                 name = CASE WHEN name = '' OR name = ?2 THEN (SELECT name FROM chats WHERE id = ?1) ELSE name END,
                 last_activity = MAX(last_activity, (SELECT last_activity FROM chats WHERE id = ?1)),
-                unread = MAX(unread, (SELECT unread FROM chats WHERE id = ?1)),
+                unread = MAX(unread, (SELECT unread FROM chats WHERE id = ?1), ?5),
                 read_through = CASE WHEN read_through IS NULL THEN (SELECT read_through FROM chats WHERE id = ?1)
                     WHEN (SELECT read_through FROM chats WHERE id = ?1) IS NULL THEN read_through
                     ELSE MAX(read_through, (SELECT read_through FROM chats WHERE id = ?1)) END,
@@ -1261,22 +1951,250 @@ impl Archive {
                     ELSE MAX(pending_unread, (SELECT pending_unread FROM chats WHERE id = ?1)) END,
                 ephemeral_expiration = CASE
                     WHEN (SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1) IS NOT NULL
-                        AND (ephemeral_setting_timestamp IS NULL OR (SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1) >= ephemeral_setting_timestamp)
+                        AND (ephemeral_setting_timestamp IS NULL OR (SELECT CASE WHEN ephemeral_setting_timestamp > 100000000000 THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END FROM chats WHERE id = ?1)
+                            >= CASE WHEN ephemeral_setting_timestamp > 100000000000 THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END)
                     THEN (SELECT ephemeral_expiration FROM chats WHERE id = ?1)
                     ELSE ephemeral_expiration END,
-                ephemeral_setting_timestamp = CASE WHEN ephemeral_setting_timestamp IS NULL THEN (SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1)
-                    WHEN (SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1) IS NULL THEN ephemeral_setting_timestamp
-                    ELSE MAX(ephemeral_setting_timestamp, (SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1)) END,
+                ephemeral_setting_timestamp = CASE WHEN ephemeral_setting_timestamp IS NULL THEN (SELECT CASE WHEN ephemeral_setting_timestamp > 100000000000 THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END FROM chats WHERE id = ?1)
+                    WHEN (SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1) IS NULL THEN CASE WHEN ephemeral_setting_timestamp > 100000000000 THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END
+                    ELSE MAX(CASE WHEN ephemeral_setting_timestamp > 100000000000 THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END, (SELECT CASE WHEN ephemeral_setting_timestamp > 100000000000 THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END FROM chats WHERE id = ?1)) END,
                 notification_sound = COALESCE(notification_sound, (SELECT notification_sound FROM chats WHERE id = ?1)),
                 voice_speed = COALESCE(voice_speed, (SELECT voice_speed FROM chats WHERE id = ?1)),
                 history_start = MAX(history_start, COALESCE((SELECT history_start FROM chats WHERE id = ?1), 0))
              WHERE id = ?4 AND EXISTS(SELECT 1 FROM chats WHERE id = ?1)",
-            params![lid_chat, pn, phone_chat, phone_chat],
+            params![lid_chat, pn, phone_chat, phone_chat, unread],
+        )?;
+        // A mute saved for the removed chat outlives the merge. The privacy id
+        // may have recreated the row unmuted, so restore it unless the merged
+        // row carries a state of its own at the same or a later timestamp.
+        let restored = transaction.execute(
+            "UPDATE chats SET
+                muted_until = (SELECT muted_until FROM chat_removals WHERE chat = ?1),
+                mute_updated_at = (SELECT mute_updated_at FROM chat_removals WHERE chat = ?1)
+             WHERE id = ?1
+               AND EXISTS (SELECT 1 FROM chat_removals WHERE chat = ?1
+                   AND (muted_until IS NOT NULL OR mute_updated_at IS NOT NULL))
+               AND (mute_updated_at IS NULL
+                   OR mute_updated_at < COALESCE(
+                       (SELECT mute_updated_at FROM chat_removals WHERE chat = ?1), -1))",
+            params![phone_chat],
         )?;
         self.purge_chat_rows(&lid_chat)?;
         transaction.execute("DELETE FROM chats WHERE id = ?1", params![lid_chat])?;
         transaction.commit()?;
-        Ok(changed > 0 || favorite || removed > 0 || had_lid_chat)
+        Ok(changed > 0 || favorite || removed > 0 || had_lid_chat || restored > 0)
+    }
+
+    /// How many distinct messages the unread counts of `from` and `to` cover,
+    /// past the read position of either and `to`'s removal point.
+    fn unread_of_both(&self, from: &str, to: &str) -> Result<i64> {
+        const NEWEST_UNREAD: &str = "SELECT id, timestamp FROM messages
+             WHERE chat = {chat} AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT COALESCE((SELECT unread FROM chats WHERE id = {chat}), 0)";
+        self.connection.query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT id) FROM
+                 (SELECT * FROM ({}) UNION ALL SELECT * FROM ({}))
+                 WHERE timestamp > MAX(
+                    COALESCE((SELECT MAX(read_through) FROM chats WHERE id IN (?1, ?2)), -1),
+                    COALESCE((SELECT through FROM chat_removals WHERE chat = ?2), -1))",
+                NEWEST_UNREAD.replace("{chat}", "?1"),
+                NEWEST_UNREAD.replace("{chat}", "?2"),
+            ),
+            params![from, to],
+            |row| row.get(0),
+        )
+    }
+
+    /// Both copies of each message that merging `from` into `to` meets and
+    /// on which they differ: the rows of `from` past `to`'s removal point
+    /// that `to` holds as well. Raw messages are not read here: a merge
+    /// fetches one only for the copy whose content it takes.
+    fn duplicate_copies(&self, from: &str, to: &str) -> Result<Vec<(String, [MessageCopy; 2])>> {
+        let mut statement = self.connection.prepare(
+            "SELECT f.id, f.content, f.edited, f.reactions, t.content, t.edited, t.reactions
+             FROM messages f JOIN messages t ON t.chat = ?2 AND t.id = f.id
+             WHERE f.chat = ?1 AND f.timestamp > COALESCE(
+                (SELECT through FROM chat_removals WHERE chat = ?2), -1)
+             AND (f.content <> t.content OR f.reactions <> t.reactions)
+             ORDER BY f.id",
+        )?;
+        let rows = statement.query_map(params![from, to], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                [
+                    MessageCopy::new(from, row.get(1)?, row.get(2)?, &row.get::<_, String>(3)?),
+                    MessageCopy::new(to, row.get(4)?, row.get(5)?, &row.get::<_, String>(6)?),
+                ],
+            ))
+        })?;
+        rows.collect()
+    }
+
+    fn stored_copy(&self, chat: &str, id: &str) -> Result<Option<MessageCopy>> {
+        self.connection
+            .query_row(
+                "SELECT content, edited, reactions FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |row| {
+                    Ok(MessageCopy::new(
+                        chat,
+                        row.get(0)?,
+                        row.get(1)?,
+                        &row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+    }
+
+    /// Settles a merged message that `chat` met twice, after the merge's
+    /// upsert kept one copy's content. `copies` are the copy merged in and
+    /// the copy that was there, as they were before it.
+    ///
+    /// Content this build cannot read, which a newer build wrote, is kept as
+    /// it is. Otherwise a deletion for everyone on either copy stands; real
+    /// content beats a placeholder (unsupported or unreadable, or phone-only
+    /// other than view-once, which is final), together with its raw
+    /// message; and a file either copy downloaded stays. With
+    /// [`Reactions::Both`] the reactions of both copies are kept, one per
+    /// person; with [`Reactions::Kept`] they stay as the upsert left them.
+    fn settle_duplicates(
+        &self,
+        chat: &str,
+        copies: Vec<(String, [MessageCopy; 2])>,
+        reactions: Reactions,
+    ) -> Result<()> {
+        for (id, copies) in copies {
+            let Some(row) = self.stored_copy(chat, &id)? else {
+                continue;
+            };
+            let [_, there] = &copies;
+            if there.content.is_none() {
+                // What was there cannot be read here: it stays as it was.
+                if row.json != there.json || row.edited != there.edited {
+                    self.connection.execute(
+                        "UPDATE messages SET content = ?3, edited = ?4 WHERE chat = ?1 AND id = ?2",
+                        params![chat, id, there.json, there.edited],
+                    )?;
+                }
+            } else if let Some(kept) = &row.content {
+                self.settle_content(chat, &id, kept, row.edited, &copies)?;
+            }
+            if reactions == Reactions::Both {
+                self.merge_reactions(chat, &id, &row.reactions, &copies)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_content(
+        &self,
+        chat: &str,
+        id: &str,
+        kept: &Content,
+        kept_edited: bool,
+        copies: &[MessageCopy; 2],
+    ) -> Result<()> {
+        if copies
+            .iter()
+            .any(|copy| matches!(copy.content, Some(Content::Revoked)))
+        {
+            if !matches!(kept, Content::Revoked) {
+                self.set_content(chat, id, &Content::Revoked, false)?;
+            }
+            return Ok(());
+        }
+        let real = if replaceable(kept) {
+            copies.iter().find(|copy| {
+                copy.content
+                    .as_ref()
+                    .is_none_or(|content| !replaceable(content))
+            })
+        } else {
+            None
+        };
+        if let Some(real) = real {
+            self.connection.execute(
+                "UPDATE messages SET raw = COALESCE(
+                    (SELECT raw FROM messages WHERE chat = ?3 AND id = ?2), raw)
+                 WHERE chat = ?1 AND id = ?2",
+                params![chat, id, real.chat],
+            )?;
+        }
+        let (mut content, edited) = match real {
+            Some(real) => match &real.content {
+                Some(content) => (content.clone(), real.edited),
+                None => {
+                    // Real content from a newer build goes in as it is stored.
+                    self.connection.execute(
+                        "UPDATE messages SET content = ?3, edited = ?4 WHERE chat = ?1 AND id = ?2",
+                        params![chat, id, real.json, real.edited],
+                    )?;
+                    return Ok(());
+                }
+            },
+            None => (kept.clone(), kept_edited),
+        };
+        for copy in copies {
+            if let Some(other) = &copy.content {
+                content.fill_local_paths(other);
+            }
+        }
+        if content != *kept || edited != kept_edited {
+            self.set_content(chat, id, &content, edited)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the reactions of both copies to the kept row's, one per person:
+    /// a reactor known by a privacy id counts as its phone number. Where
+    /// both copies hold one from the same person, the kept row's stays.
+    fn merge_reactions(
+        &self,
+        chat: &str,
+        id: &str,
+        kept: &[crate::model::Reaction],
+        copies: &[MessageCopy; 2],
+    ) -> Result<()> {
+        let mut merged = kept.to_vec();
+        let mut people = kept
+            .iter()
+            .map(|reaction| self.reactor(&reaction.sender))
+            .collect::<Result<Vec<_>>>()?;
+        for reaction in copies.iter().flat_map(|copy| &copy.reactions) {
+            let person = self.reactor(&reaction.sender)?;
+            if !people.contains(&person) {
+                merged.push(crate::model::Reaction {
+                    sender: person.clone(),
+                    ..reaction.clone()
+                });
+                people.push(person);
+            }
+        }
+        if merged != kept {
+            self.connection.execute(
+                "UPDATE messages SET reactions = ?3 WHERE chat = ?1 AND id = ?2",
+                params![chat, id, serde_json::to_string(&merged).unwrap_or_default()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A reactor's phone-number id, when they reacted under a privacy id
+    /// whose number is known.
+    fn reactor(&self, sender: &str) -> Result<String> {
+        let Some(lid) = sender.strip_suffix("@lid") else {
+            return Ok(sender.to_owned());
+        };
+        let pn: Option<String> = self
+            .connection
+            .query_row("SELECT pn FROM lids WHERE lid = ?1", params![lid], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(pn.map_or_else(|| sender.to_owned(), |pn| format!("{pn}@s.whatsapp.net")))
     }
 
     pub fn lids(&self) -> Result<Vec<(String, String)>> {
@@ -1296,7 +2214,9 @@ impl Archive {
         if self.message_removed(&message.chat, &message.id)? {
             return Ok(());
         }
-        self.connection.execute(
+        // Preparing this costs more than running it: it compiles the checks of
+        // every index on the table.
+        let mut insert = self.connection.prepare_cached(
             "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
              ON CONFLICT(chat, id) DO UPDATE SET
@@ -1320,32 +2240,32 @@ impl Archive {
                 forwarded = excluded.forwarded,
                 delivered_at = COALESCE(delivered_at, excluded.delivered_at),
                 read_at = COALESCE(read_at, excluded.read_at)",
-            params![
-                message.chat,
-                message.id,
-                message.sender,
-                message.sender_name,
-                message.from_me,
-                message.timestamp,
-                serde_json::to_string(&message.content).unwrap_or_default(),
-                status_rank(message.status),
-                message
-                    .quoted
-                    .as_ref()
-                    .map(|quoted| serde_json::to_string(quoted).unwrap_or_default()),
-                serde_json::to_string(&message.reactions).unwrap_or_default(),
-                message.edited,
-                raw,
-                message.thumbnail.as_deref(),
-                serde_json::to_string(&message.mentions).unwrap_or_default(),
-                message.forwarded,
-                message.delivered_at,
-                message.read_at,
-                // An explicit failure still writes over a further state.
-                status_rank(Delivery::Failed),
-                message.history_order,
-            ],
         )?;
+        insert.execute(params![
+            message.chat,
+            message.id,
+            message.sender,
+            message.sender_name,
+            message.from_me,
+            message.timestamp,
+            serde_json::to_string(&message.content).unwrap_or_default(),
+            status_rank(message.status),
+            message
+                .quoted
+                .as_ref()
+                .map(|quoted| serde_json::to_string(quoted).unwrap_or_default()),
+            serde_json::to_string(&message.reactions).unwrap_or_default(),
+            message.edited,
+            raw,
+            message.thumbnail.as_deref(),
+            serde_json::to_string(&message.mentions).unwrap_or_default(),
+            message.forwarded,
+            message.delivered_at,
+            message.read_at,
+            // An explicit failure still writes over a further state.
+            status_rank(Delivery::Failed),
+            message.history_order,
+        ])?;
         if matches!(message.content, Content::Image { motion: None, .. }) {
             self.connection
                 .execute(MARK_MOTION, params![message.chat, message.id])?;
@@ -1428,7 +2348,8 @@ impl Archive {
              FROM messages
              WHERE chat = ?1 AND timestamp >= ?2 AND timestamp < ?3
              AND json_valid(content)
-             AND (?4 IS NULL OR {SEARCHED_TEXT} LIKE ?4 ESCAPE '\\')
+             AND json_extract(content, '$.kind') != 'disappearing_timer'
+             AND (?4 IS NULL OR holds_words({SEARCHED_TEXT}, ?4))
              ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
              LIMIT ?5"
         );
@@ -1438,7 +2359,7 @@ impl Archive {
                 chat,
                 from.unwrap_or(i64::MIN),
                 until.unwrap_or(i64::MAX),
-                search_pattern(needle),
+                search_words(needle),
                 limit as i64
             ],
             searched_message,
@@ -1450,74 +2371,73 @@ impl Archive {
     /// chat's pictures and videos, its documents, and its text messages that
     /// hold a web link, each kind newest first and cut at `limit`.
     pub fn media_docs_links(&self, chat: &str, limit: usize) -> Result<Vec<Message>> {
-        let mut rows = self.rows_of_kind(chat, "IN ('image', 'video')", limit)?;
-        rows.extend(self.rows_of_kind(chat, "= 'document'", limit)?);
-        // Only text rows with a preview or an address that names its scheme
-        // or starts with `www.` are read: finding a bare domain the way the
-        // bubble underlines it would parse every text row of a long chat on
-        // the worker thread, so a bare domain without a preview is not
-        // listed. The bubble's parser then keeps the rows that do hold an
-        // address, and the reading stops at the newest `limit` of those, so
-        // text such as "http://x" never takes the place of an older link.
-        let sql = format!(
-            "SELECT {BARE_COLUMNS}
-             FROM messages
-             WHERE chat = ?1 AND json_valid(content)
-               AND json_extract(content, '$.kind') = 'text'
-               AND (json_extract(content, '$.preview') IS NOT NULL
-                    OR json_extract(content, '$.text') LIKE '%http://%'
-                    OR json_extract(content, '$.text') LIKE '%https://%'
-                    OR json_extract(content, '$.text') LIKE '%www.%')
-             ORDER BY timestamp DESC, rowid DESC"
-        );
-        let mut statement = self.connection.prepare(&sql)?;
-        let mut links = 0;
-        for row in statement.query_map(params![chat], searched_message)? {
-            let row = row?;
-            if !row.content.web_links().is_empty() {
-                rows.push(row);
-                links += 1;
-                if links == limit {
-                    break;
-                }
-            }
-        }
+        let mut rows = self.shared_rows(chat, "media", SEARCH_COLUMNS, limit, |_| true)?;
+        rows.extend(self.shared_rows(chat, "document", SEARCH_COLUMNS, limit, |_| true)?);
+        // The bubble's parser keeps the rows that do hold an address, and
+        // the reading stops at the newest `limit` of those, so text such as
+        // "http://x" never takes the place of an older link.
+        rows.extend(self.shared_rows(chat, "link", BARE_COLUMNS, limit, |row| {
+            !row.content.web_links().is_empty()
+        })?);
         rows.sort_by_key(|row| std::cmp::Reverse(row.timestamp));
         Ok(rows)
     }
 
-    /// One chat's newest messages whose content kind matches the SQL
-    /// comparison `kinds`, such as `= 'document'`.
-    fn rows_of_kind(&self, chat: &str, kinds: &str, limit: usize) -> Result<Vec<Message>> {
+    /// One chat's newest `limit` messages of a [`SHARED_KIND`] that `keep`
+    /// accepts, read from its index alone.
+    fn shared_rows(
+        &self,
+        chat: &str,
+        kind: &str,
+        columns: &str,
+        limit: usize,
+        keep: impl Fn(&Message) -> bool,
+    ) -> Result<Vec<Message>> {
         let sql = format!(
-            "SELECT {SEARCH_COLUMNS}
-             FROM messages
-             WHERE chat = ?1 AND json_valid(content)
-               AND json_extract(content, '$.kind') {kinds}
-             ORDER BY timestamp DESC, rowid DESC
-             LIMIT ?2"
+            "SELECT {columns}
+             FROM messages INDEXED BY messages_shared
+             WHERE chat = ?1 AND {SHARED_KIND} = ?2
+             ORDER BY timestamp DESC, rowid DESC"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(params![chat, limit as i64], searched_message)?;
-        rows.collect()
+        statement
+            .query_map(params![chat, kind], searched_message)?
+            .filter(|row| row.as_ref().map_or(true, &keep))
+            .take(limit)
+            .collect()
     }
 
-    /// Searches visible message text, filenames, polls, contacts, and places.
-    /// ASCII matching is case-insensitive; other text follows SQLite behavior.
+    /// Searches visible message text, filenames, polls, contacts, and places
+    /// for every word of `needle`, in any order, ignoring case and accents as
+    /// the chat list's search does.
+    ///
+    /// Messages with the whole phrase come first, then the others, newest
+    /// first in each group. Words match inside longer ones too, "te amo" in
+    /// "gente, vamos", and enough newer matches like that would push the
+    /// message meant past the limit. This reads every message anyway;
+    /// [`Self::search_chat_messages`] stops at its limit, so it stays newest
+    /// first.
     pub fn search_messages(&self, needle: &str, limit: usize) -> Result<Vec<Message>> {
         let sql = format!(
             "SELECT {SEARCH_COLUMNS}
              FROM messages
-             WHERE json_valid(content) AND {SEARCHED_TEXT} LIKE ?1 ESCAPE '\\'
-             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             WHERE json_valid(content) AND holds_words({SEARCHED_TEXT}, ?1)
+             ORDER BY CASE WHEN ?3 IS NULL THEN 0 ELSE holds_words({SEARCHED_TEXT}, ?3) END DESC,
+                 timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
              LIMIT ?2"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(
-            params![search_pattern(needle), limit as i64],
+            params![search_words(needle), limit as i64, search_phrase(needle)],
             searched_message,
         )?;
         rows.collect()
+    }
+
+    /// Runs `sql` on the archive, for tests that need a row it cannot read.
+    #[cfg(test)]
+    pub(crate) fn execute_for_tests(&self, sql: &str) {
+        self.connection.execute_batch(sql).unwrap();
     }
 
     /// Returns messages from `from` through `before`, ascending and limited.
@@ -1694,12 +2614,21 @@ impl Archive {
 
     /// Messages filed as unsupported without a named kind, with their raw protobuf.
     pub fn unsupported_with_raw(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+        self.unsupported_kind_with_raw("message")
+    }
+
+    /// Messages filed under a particular unsupported kind, with their raw protobuf.
+    pub(crate) fn unsupported_kind_with_raw(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<(String, String, Vec<u8>)>> {
         let mut statement = self.connection.prepare(
             "SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL AND json_valid(content)
              AND json_extract(content, '$.kind') = 'unsupported'
-             AND json_extract(content, '$.what') = 'message'",
+             AND json_extract(content, '$.what') = ?1",
         )?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let rows =
+            statement.query_map([kind], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
     }
 
@@ -1748,7 +2677,7 @@ impl Archive {
 
     /// Commits removal, barriers, and pending cleanup for every known identity.
     pub fn delete_message_aliases(&self, chats: &[String], id: &str) -> Result<bool> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = Batch::begin(&self.connection)?;
         let mut deleted = 0;
         for chat in chats {
             transaction.execute(
@@ -1795,7 +2724,7 @@ impl Archive {
 
     /// Saves authoritative acceptance separately from fallible physical cleanup.
     pub fn confirm_message_removal(&self, account: &str, chats: &[String], id: &str) -> Result<()> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = Batch::begin(&self.connection)?;
         // The caller supplies the current protocol account, including before its
         // Connected event. Bind replay checks to that same persisted identity.
         transaction.execute(
@@ -1876,65 +2805,189 @@ impl Archive {
     /// Atomically removes only the range the linked device knew about, keeping
     /// newer messages and a durable barrier against replay after restart.
     pub fn remove_chat_through(&self, chat: &str, through: i64, delete: bool) -> Result<Removed> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let through = self
+        self.remove_chat_range(chat, through, delete, delete)
+    }
+
+    /// Clears messages through `through` while keeping the chat listed and
+    /// preserving starred messages unless `delete_starred` is set.
+    pub fn clear_chat_through(
+        &self,
+        chat: &str,
+        through: i64,
+        delete_starred: bool,
+    ) -> Result<Removed> {
+        self.remove_chat_range(chat, through, false, delete_starred)
+    }
+
+    fn remove_chat_range(
+        &self,
+        chat: &str,
+        through: i64,
+        delete: bool,
+        delete_starred: bool,
+    ) -> Result<Removed> {
+        let transaction = Batch::begin(&self.connection)?;
+        let barrier = self
             .removal_point(chat)?
             .map_or(through, |old| old.max(through));
         self.connection.execute(
             "INSERT INTO chat_removals (chat, through) VALUES (?1, ?2)
              ON CONFLICT(chat) DO UPDATE SET through = MAX(through, excluded.through)",
-            params![chat, through],
+            params![chat, barrier],
         )?;
+        let keep_starred = !delete && !delete_starred;
         let newer: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1 AND timestamp > ?2)",
             params![chat, through],
             |row| row.get(0),
         )?;
-        let removed = if newer {
-            let media =
-                self.cached_media("m.chat = ?1 AND m.timestamp <= ?2", params![chat, through])?;
+        let kept_starred = keep_starred
+            && self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages m
+                 JOIN stars s ON s.chat = m.chat AND s.id = m.id AND s.starred = 1
+                 WHERE m.chat = ?1 AND m.timestamp <= ?2)",
+                params![chat, through],
+                |row| row.get(0),
+            )?;
+        let removed = if newer || kept_starred {
+            let filter = if keep_starred {
+                "m.chat = ?1 AND m.timestamp <= ?2
+                 AND NOT EXISTS (SELECT 1 FROM stars s
+                     WHERE s.chat = m.chat AND s.id = m.id AND s.starred = 1)"
+            } else {
+                "m.chat = ?1 AND m.timestamp <= ?2"
+            };
+            let mut media = self.cached_media(filter, params![chat, through])?;
             self.connection.execute(
-                "DELETE FROM messages WHERE chat = ?1 AND timestamp <= ?2",
+                &format!(
+                    "DELETE FROM message_pins WHERE chat = ?1 AND id IN
+                     (SELECT m.id FROM messages m WHERE {filter})"
+                ),
                 params![chat, through],
             )?;
+            if !keep_starred {
+                self.connection.execute(
+                    "DELETE FROM stars WHERE chat = ?1 AND id IN
+                     (SELECT id FROM messages WHERE chat = ?1 AND timestamp <= ?2)",
+                    params![chat, through],
+                )?;
+            }
             self.connection.execute(
-                "UPDATE chats SET unread = MIN(unread, (SELECT COUNT(*) FROM messages
-                    WHERE chat = ?1 AND from_me = 0 AND timestamp > COALESCE(read_through, 0))),
-                    pending_read = CASE WHEN pending_read <= ?2 THEN NULL ELSE pending_read END
-                 WHERE id = ?1",
+                &format!("DELETE FROM messages AS m WHERE {filter}"),
                 params![chat, through],
             )?;
+            self.drop_referenced_media(&mut media)?;
+            let existed = if newer {
+                self.connection.execute(
+                    "UPDATE chats SET unread = MIN(unread, (SELECT COUNT(*) FROM messages
+                        WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
+                        AND timestamp > MAX(COALESCE(read_through, 0), ?2))),
+                        pending_read = CASE WHEN pending_read <= ?2 THEN NULL ELSE pending_read END
+                     WHERE id = ?1",
+                    params![chat, through],
+                )? > 0
+            } else {
+                self.connection
+                    .execute("DELETE FROM drafts WHERE chat = ?1", params![chat])?;
+                self.connection.execute(
+                    "UPDATE chats SET unread = 0, read_through = NULL, pending_read = NULL,
+                         marked_unread = 0, pending_unread = NULL
+                         WHERE id = ?1",
+                    params![chat],
+                )? > 0
+            };
             Removed {
-                existed: true,
+                existed,
                 media,
+                kept_starred,
             }
         } else if delete {
             self.delete_chat(chat)?
         } else {
-            self.clear_chat(chat)?
+            self.clear_chat_all(chat)?
         };
         transaction.commit()?;
         Ok(removed)
     }
 
-    /// Removes a chat with everything stored for it.
+    /// Removes a chat with everything stored for it. Its mute outlives the
+    /// row, so a chat that comes back stays quiet until it is unmuted.
     ///
     /// `existed` reports whether a chat row was actually there, so a replayed
     /// sync action does not announce a removal twice.
     pub fn delete_chat(&self, chat: &str) -> Result<Removed> {
         let media = self.chat_media(chat)?;
+        self.connection.execute(
+            "INSERT INTO chat_removals (chat, through, muted_until, mute_updated_at)
+             SELECT id, COALESCE((SELECT through FROM chat_removals WHERE chat = ?1), 0),
+                 muted_until, mute_updated_at
+             FROM chats WHERE id = ?1
+                 AND (muted_until IS NOT NULL OR mute_updated_at IS NOT NULL)
+             ON CONFLICT(chat) DO UPDATE SET
+                 muted_until = excluded.muted_until,
+                 mute_updated_at = excluded.mute_updated_at
+             WHERE COALESCE(excluded.mute_updated_at, -1)
+                 >= COALESCE(chat_removals.mute_updated_at, -1)",
+            params![chat],
+        )?;
         let existed = self
             .connection
             .execute("DELETE FROM chats WHERE id = ?1", params![chat])?
             > 0;
         self.purge_chat_rows(chat)?;
-        Ok(Removed { existed, media })
+        Ok(Removed {
+            existed,
+            media,
+            kept_starred: false,
+        })
     }
 
-    /// Removes a chat's messages while keeping the chat itself, matching
-    /// WhatsApp's "clear chat". The chat list preview empties through the
-    /// message join; unread counters reset because clearing implies read.
+    /// Removes a chat's unstarred messages while keeping the chat itself,
+    /// matching WhatsApp's "clear chat". The chat list preview follows the
+    /// remaining messages; unread counters reset because clearing implies read.
     pub fn clear_chat(&self, chat: &str) -> Result<Removed> {
+        let has_starred: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m
+             JOIN stars s ON s.chat = m.chat AND s.id = m.id AND s.starred = 1
+             WHERE m.chat = ?1)",
+            params![chat],
+            |row| row.get(0),
+        )?;
+        if !has_starred {
+            return self.clear_chat_all(chat);
+        }
+        let filter = "m.chat = ?1 AND NOT EXISTS (SELECT 1 FROM stars s
+                      WHERE s.chat = m.chat AND s.id = m.id AND s.starred = 1)";
+        let mut media = self.cached_media(filter, params![chat])?;
+        self.connection.execute(
+            &format!(
+                "DELETE FROM message_pins WHERE chat = ?1 AND id IN
+                 (SELECT m.id FROM messages m WHERE {filter})"
+            ),
+            params![chat],
+        )?;
+        self.connection.execute(
+            &format!("DELETE FROM messages AS m WHERE {filter}"),
+            params![chat],
+        )?;
+        self.drop_referenced_media(&mut media)?;
+        self.connection
+            .execute("DELETE FROM drafts WHERE chat = ?1", params![chat])?;
+        let existed = self.connection.execute(
+            "UPDATE chats SET unread = 0, read_through = NULL, pending_read = NULL,
+                 marked_unread = 0, pending_unread = NULL
+                 WHERE id = ?1",
+            params![chat],
+        )? > 0;
+        Ok(Removed {
+            existed,
+            media,
+            kept_starred: true,
+        })
+    }
+
+    /// Removes every message and chat-scoped row while keeping the chat row.
+    fn clear_chat_all(&self, chat: &str) -> Result<Removed> {
         let media = self.chat_media(chat)?;
         let existed = self.connection.execute(
             "UPDATE chats SET unread = 0, read_through = NULL, pending_read = NULL,
@@ -1943,7 +2996,11 @@ impl Archive {
             params![chat],
         )? > 0;
         self.purge_chat_rows(chat)?;
-        Ok(Removed { existed, media })
+        Ok(Removed {
+            existed,
+            media,
+            kept_starred: false,
+        })
     }
 
     /// Drops every chat-scoped row outside the `chats` table itself.
@@ -1952,11 +3009,13 @@ impl Archive {
             "messages",
             "motion_clips",
             "group_receipts",
+            "edit_ids",
             "polls",
             "poll_history",
             "local_chat_labels",
             "drafts",
             "stars",
+            "message_pins",
         ] {
             self.connection.execute(
                 &format!("DELETE FROM {table} WHERE chat = ?1"),
@@ -1979,7 +3038,7 @@ impl Archive {
         // The query walks the newest first, so the page is turned back round:
         // the strip and the stepping both read oldest to newest.
         let mut list = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              ORDER BY timestamp DESC, rowid DESC",
@@ -2020,7 +3079,7 @@ impl Archive {
         let ahead = limit / 2;
         let behind = limit - ahead;
         let mut list = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              AND (timestamp < ?2 OR (timestamp = ?2 AND rowid <= ?3))
@@ -2031,7 +3090,7 @@ impl Archive {
         )?;
         list.reverse();
         let mut newer = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              AND (timestamp > ?2 OR (timestamp = ?2 AND rowid > ?3))
@@ -2067,14 +3126,16 @@ impl Archive {
             let timestamp: i64 = row.get(1)?;
             let raw: String = row.get(2)?;
             let thumbnail: Option<Vec<u8>> = row.get(3)?;
-            Ok((id, timestamp, raw, thumbnail))
+            let sender: String = row.get(4)?;
+            let sender_name: Option<String> = row.get(5)?;
+            Ok((id, timestamp, raw, thumbnail, sender, sender_name))
         })?;
         let mut list = Vec::new();
         for row in rows {
             if list.len() >= limit {
                 break;
             }
-            let (id, timestamp, raw, thumbnail) = row?;
+            let (id, timestamp, raw, thumbnail, sender, sender_name) = row?;
             let content: Content = serde_json::from_str(&raw).unwrap_or(Content::Unsupported {
                 what: "unreadable".into(),
             });
@@ -2084,6 +3145,8 @@ impl Archive {
                 &content,
                 thumbnail.as_deref(),
                 Path::is_file,
+                &sender,
+                sender_name.as_deref(),
             );
             // A carousel's cards stay in their own order once the page is
             // turned back round.
@@ -2103,8 +3166,65 @@ impl Archive {
         self.cached_media("m.chat = ?1", params![chat])
     }
 
+    /// Attachment paths of message `id` in any of `chats` (one chat, or its
+    /// phone-number and privacy-id aliases) that no other message uses. Read
+    /// before the message is deleted or revoked, so its files can go too.
+    pub fn files_only_in(&self, chats: &[String], id: &str) -> Result<Vec<PathBuf>> {
+        let chats = serde_json::to_string(chats).unwrap_or_default();
+        let mut files = self.cached_media(
+            "m.id = ?2 AND m.chat IN (SELECT value FROM json_each(?1))",
+            params![chats, id],
+        )?;
+        files.sort();
+        files.dedup();
+        let mut only = Vec::new();
+        for file in files {
+            if !self.file_used_outside(&chats, id, &file)? {
+                only.push(file);
+            }
+        }
+        Ok(only)
+    }
+
+    /// Whether any message points at `file`, such as a forward made here of
+    /// the message a late download belonged to.
+    pub fn file_in_use(&self, file: &Path) -> Result<bool> {
+        self.file_used_outside("[]", "", file)
+    }
+
+    /// Whether a message other than `id` in the JSON list `chats` points at
+    /// `file`, as an attachment, a card picture or document, a carousel
+    /// picture, a motion clip or a sticker's sound.
+    fn file_used_outside(&self, chats: &str, id: &str, file: &Path) -> Result<bool> {
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM messages
+                     WHERE NOT (id = ?2 AND chat IN (SELECT value FROM json_each(?1)))
+                       AND (json_extract(content, '$.media.path') = ?3
+                            OR json_extract(content, '$.card.image.path') = ?3
+                            OR json_extract(content, '$.card.document.media.path') = ?3
+                            OR json_extract(content, '$.motion.path') = ?3
+                            OR json_extract(content, '$.audio.path') = ?3
+                            OR EXISTS (SELECT 1 FROM json_each(content, '$.card.carousel') c
+                                       WHERE json_extract(c.value, '$.image.path') = ?3)))",
+            )?
+            .query_row(params![chats, id, file.to_string_lossy()], |row| row.get(0))
+    }
+
+    /// Drops paths from `media` that are still referenced by any surviving
+    /// message in one pass, avoiding per-file scans when clearing large chats.
+    fn drop_referenced_media(&self, media: &mut Vec<PathBuf>) -> Result<()> {
+        if media.is_empty() {
+            return Ok(());
+        }
+        let in_use: std::collections::HashSet<PathBuf> =
+            self.cached_media("1=1", [])?.into_iter().collect();
+        media.retain(|file| !in_use.contains(file));
+        Ok(())
+    }
+
     /// Attachment paths of the messages matching `filter` (over `messages m`),
-    /// including an interactive card's image and each carousel card's image.
+    /// including an interactive card's image or document and each carousel card's image.
     fn cached_media(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<PathBuf>> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT file FROM (
@@ -2112,7 +3232,11 @@ impl Archive {
                  UNION ALL
                  SELECT json_extract(m.content, '$.card.image.path') FROM messages m WHERE {filter}
                  UNION ALL
+                 SELECT json_extract(m.content, '$.card.document.media.path') FROM messages m WHERE {filter}
+                 UNION ALL
                  SELECT json_extract(m.content, '$.motion.path') FROM messages m WHERE {filter}
+                 UNION ALL
+                 SELECT json_extract(m.content, '$.audio.path') FROM messages m WHERE {filter}
                  UNION ALL
                  SELECT json_extract(c.value, '$.image.path')
                  FROM messages m, json_each(m.content, '$.card.carousel') c WHERE {filter}
@@ -2177,32 +3301,73 @@ impl Archive {
 
     /// The oldest of a chat's `unread` newest incoming messages that mentions
     /// us (under any id in `ours`) or everyone.
+    ///
+    /// It runs for every message a group receives, so it does not read the
+    /// window's messages: each row is a page to find and decrypt, and a
+    /// catch-up into a group with many unread messages grew quadratically.
+    /// The window's oldest second is counted out on `messages_incoming`, from
+    /// the index alone, and only the messages that mention someone are read,
+    /// through `messages_mentioning`.
     pub fn unread_mention(&self, chat: &str, unread: u32, ours: &[&str]) -> Result<Option<String>> {
         if unread == 0 {
             return Ok(None);
         }
-        let mut statement = self.connection.prepare(
-            "SELECT id, mentions FROM messages WHERE chat = ?1 AND from_me = 0
-             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC,
-                      rowid DESC
-             LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![chat, unread], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let oldest_second: Option<i64> = self
+            .connection
+            .prepare_cached(UNREAD_WINDOW_START)?
+            .query_row(params![chat, unread - 1], |row| row.get(0))
+            .optional()?;
+        // Of the window's messages in its oldest second, the newest `room`.
+        let mut room_at_start = None;
+        if let Some(second) = oldest_second {
+            let newer: u32 = self
+                .connection
+                .prepare_cached(UNREAD_NEWER_THAN)?
+                .query_row(params![chat, second], |row| row.get(0))?;
+            let room = unread.saturating_sub(newer);
+            let positions = self
+                .connection
+                .prepare_cached(
+                    "SELECT COALESCE(history_order, 9223372036854775807), rowid FROM messages
+                     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
+                       AND timestamp = ?2
+                     ORDER BY 1 DESC, 2 DESC LIMIT ?3",
+                )?
+                .query_map(params![chat, second, room], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<std::collections::HashSet<_>>>()?;
+            room_at_start = Some(positions);
+        }
+        let from = oldest_second.unwrap_or(i64::MIN);
+        let mut statement = self.connection.prepare_cached(UNREAD_MENTIONING)?;
+        let rows = statement.query_map(params![chat, from], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                (row.get::<_, i64>(3)?, row.get::<_, i64>(4)?),
+            ))
         })?;
-        let mut oldest = None;
         for row in rows {
-            let (id, mentions) = row?;
+            let (id, mentions, timestamp, position) = row?;
+            if Some(timestamp) == oldest_second
+                && !room_at_start
+                    .as_ref()
+                    .is_some_and(|room| room.contains(&position))
+            {
+                continue;
+            }
             let mentions: Vec<crate::model::MentionRef> =
                 serde_json::from_str(&mentions).unwrap_or_default();
             if mentions
                 .iter()
                 .any(|mention| crate::mentions::names_us(mention, ours))
             {
-                oldest = Some(id);
+                return Ok(Some(id));
             }
         }
-        Ok(oldest)
+        Ok(None)
     }
 
     pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
@@ -2246,7 +3411,9 @@ impl Archive {
         let id: Option<String> = self
             .connection
             .query_row(
-                "SELECT id FROM messages WHERE chat = ?1 ORDER BY timestamp ASC, COALESCE(history_order, 9223372036854775807) ASC, rowid ASC LIMIT 1",
+                "SELECT id FROM messages WHERE chat = ?1
+                 AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
+                 ORDER BY timestamp ASC, COALESCE(history_order, 9223372036854775807) ASC, rowid ASC LIMIT 1",
                 params![chat],
                 |row| row.get(0),
             )
@@ -2302,7 +3469,7 @@ impl Archive {
     /// The chat's activity follows: an activity time this message set moves
     /// to the chat's newest message, and later activity stays.
     pub fn restamp_sent(&self, chat: &str, id: &str, timestamp: i64) -> Result<bool> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = Batch::begin(&self.connection)?;
         let Some(old) = transaction
             .query_row(
                 "SELECT timestamp FROM messages
@@ -2378,6 +3545,49 @@ impl Archive {
         content: &Content,
         edited: bool,
     ) -> Result<bool> {
+        // A revoke's writes land together, or a failed one leaves the row
+        // as it was for a retry.
+        let batch = Batch::begin(&self.connection)?;
+        let changed = self.write_content(chat, id, content, edited)?;
+        if matches!(content, Content::Revoked) {
+            self.forget_revoked(chat, id)?;
+        }
+        batch.commit()?;
+        Ok(changed)
+    }
+
+    /// Shows a message we are deleting for everyone as deleted, keeping its
+    /// original protobuf, preview picture, pin and motion clip until
+    /// WhatsApp accepts the revoke ([`Archive::forget_revoked`]): should the
+    /// send fail, [`Archive::set_content`] with the old content restores it.
+    pub fn mark_revoking(&self, chat: &str, id: &str) -> Result<bool> {
+        self.write_content(chat, id, &Content::Revoked, false)
+    }
+
+    /// Lets go of what a message deleted for everyone has nothing left to
+    /// serve: the original protobuf (body, media keys), the preview picture,
+    /// its pin, and a motion photo's clip with the keys to fetch it. Only a
+    /// row still shown as revoked is touched; false when there was none.
+    pub fn forget_revoked(&self, chat: &str, id: &str) -> Result<bool> {
+        let batch = Batch::begin(&self.connection)?;
+        let changed = batch.execute(
+            "UPDATE messages SET raw = NULL, thumbnail = NULL
+             WHERE chat = ?1 AND id = ?2 AND json_valid(content)
+               AND json_extract(content, '$.kind') = 'revoked'",
+            params![chat, id],
+        )?;
+        if changed > 0 {
+            self.delete_pin(chat, id)?;
+            batch.execute(
+                "DELETE FROM motion_clips WHERE chat = ?1 AND parent = ?2",
+                params![chat, id],
+            )?;
+        }
+        batch.commit()?;
+        Ok(changed > 0)
+    }
+
+    fn write_content(&self, chat: &str, id: &str, content: &Content, edited: bool) -> Result<bool> {
         let changed = self.connection.execute(
             "UPDATE messages SET content = ?3, edited = ?4 WHERE chat = ?1 AND id = ?2",
             params![
@@ -2387,14 +3597,11 @@ impl Archive {
                 edited
             ],
         )?;
-        if matches!(content, Content::Revoked) {
-            // Deleted for everyone: the message is gone, so its pin is too.
-            self.delete_pin(chat, id)?;
-        }
         Ok(changed > 0)
     }
 
-    /// Replaces an edited body and its mention metadata in one write.
+    /// Replaces an edited body and its mention metadata in one write. An edit
+    /// that arrives after the message was deleted for everyone changes nothing.
     pub fn set_edited_content(
         &self,
         chat: &str,
@@ -2403,7 +3610,9 @@ impl Archive {
         mentions: &[crate::model::MentionRef],
     ) -> Result<bool> {
         let changed = self.connection.execute(
-            "UPDATE messages SET content = ?3, mentions = ?4, edited = 1 WHERE chat = ?1 AND id = ?2",
+            "UPDATE messages SET content = ?3, mentions = ?4, edited = 1
+             WHERE chat = ?1 AND id = ?2
+               AND NOT (json_valid(content) AND json_extract(content, '$.kind') = 'revoked')",
             params![
                 chat,
                 id,
@@ -2449,17 +3658,20 @@ impl Archive {
 
     pub fn upsert_contact(&self, contact: &Contact) -> Result<()> {
         self.connection.execute(
-            "INSERT INTO contacts (id, full_name, first_name, push_name) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO contacts (id, full_name, first_name, push_name, saved) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
                 first_name = CASE WHEN excluded.full_name IS NULL THEN first_name
                     ELSE excluded.first_name END,
                 full_name = COALESCE(excluded.full_name, full_name),
-                push_name = COALESCE(excluded.push_name, push_name)",
+                push_name = COALESCE(excluded.push_name, push_name),
+                saved = MAX(contacts.saved, excluded.saved),
+                removed = CASE WHEN excluded.saved THEN 0 ELSE removed END",
             params![
                 contact.id,
                 contact.full_name,
                 contact.first_name,
-                contact.push_name
+                contact.push_name,
+                i64::from(contact.saved)
             ],
         )?;
         Ok(())
@@ -2469,14 +3681,15 @@ impl Archive {
     pub fn contact(&self, id: &str) -> Result<Option<Contact>> {
         self.connection
             .query_row(
-                "SELECT id, full_name, first_name, push_name FROM contacts WHERE id = ?1",
+                "SELECT id, full_name, first_name, push_name, saved FROM contacts WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(Contact {
                         id: row.get(0)?,
-                        full_name: row.get(1)?,
+                        full_name: saved_name(row.get(1)?),
                         first_name: row.get(2)?,
                         push_name: row.get(3)?,
+                        saved: row.get::<_, i64>(4)? != 0,
                     })
                 },
             )
@@ -2486,15 +3699,174 @@ impl Archive {
     pub fn contacts(&self) -> Result<Vec<Contact>> {
         let mut statement = self
             .connection
-            .prepare("SELECT id, full_name, first_name, push_name FROM contacts")?;
+            .prepare("SELECT id, full_name, first_name, push_name, saved FROM contacts")?;
         let rows = statement.query_map([], |row| {
             Ok(Contact {
                 id: row.get(0)?,
-                full_name: row.get(1)?,
+                full_name: saved_name(row.get(1)?),
                 first_name: row.get(2)?,
                 push_name: row.get(3)?,
+                saved: row.get::<_, i64>(4)? != 0,
             })
         })?;
+        rows.collect()
+    }
+
+    /// Drops a contact's saved name, keeping the name they gave themselves.
+    /// They count as deleted until the address book saves them again.
+    pub fn forget_contact(&self, id: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE contacts SET saved = 0, removed = 1, full_name = NULL, first_name = NULL
+             WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the contact was deleted and not saved again since.
+    pub fn contact_removed(&self, id: &str) -> Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM contacts WHERE id = ?1 AND removed)",
+            params![id],
+            |row| row.get(0),
+        )
+    }
+
+    /// Whether any status update is filed under `sender`.
+    pub fn has_statuses_from(&self, sender: &str) -> Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM statuses WHERE sender = ?1)",
+            params![sender],
+            |row| row.get(0),
+        )
+    }
+
+    /// Stores one status update, keeping its seen state when it is already
+    /// there, taking a better poster name when the row offers one, and never
+    /// dropping a picture or video that already downloaded.
+    pub fn put_status(&self, status: &StatusUpdate) -> Result<()> {
+        let mut status = status.clone();
+        if let Ok(Some(existing)) = self.status(&status.id)
+            && let Some(media) = status_media_mut(&mut status.content)
+            && media.path.is_none()
+            && let Some(downloaded) = status_media(&existing.content)
+        {
+            media.path = downloaded.path.clone();
+        }
+        let content = serde_json::to_string(&status.content)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.connection.execute(
+            "INSERT INTO statuses (id, sender, sender_name, timestamp, from_me, content, background, viewed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                sender_name = COALESCE(excluded.sender_name, statuses.sender_name),
+                content = excluded.content,
+                background = COALESCE(excluded.background, statuses.background),
+                viewed = statuses.viewed",
+            params![
+                status.id,
+                status.sender,
+                status.sender_name,
+                status.timestamp,
+                i64::from(status.from_me),
+                content,
+                status.background.map(i64::from),
+                i64::from(status.viewed),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every status update in the archive, newest first.
+    pub fn statuses(&self) -> Result<Vec<StatusUpdate>> {
+        self.query_statuses("SELECT id, sender, sender_name, timestamp, from_me, content, background, viewed, download_failed FROM statuses ORDER BY timestamp DESC")
+    }
+
+    /// One status update by id.
+    pub fn status(&self, id: &str) -> Result<Option<StatusUpdate>> {
+        self.connection
+            .query_row(
+                "SELECT id, sender, sender_name, timestamp, from_me, content, background, viewed, download_failed FROM statuses WHERE id = ?1",
+                params![id],
+                status_row,
+            )
+            .optional()
+    }
+
+    /// The status's own protobuf, kept for downloading its picture again.
+    pub fn status_raw(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.connection
+            .query_row(
+                "SELECT raw FROM statuses WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+    }
+
+    /// Stores the status's own protobuf.
+    pub fn set_status_raw(&self, id: &str, raw: &[u8]) -> Result<()> {
+        self.connection.execute(
+            "UPDATE statuses SET raw = ?2 WHERE id = ?1",
+            params![id, raw],
+        )?;
+        Ok(())
+    }
+
+    /// Records whether the status picture's last download failed.
+    pub fn set_status_download_failed(&self, id: &str, failed: bool) -> Result<()> {
+        self.connection.execute(
+            "UPDATE statuses SET download_failed = ?2 WHERE id = ?1",
+            params![id, i64::from(failed)],
+        )?;
+        Ok(())
+    }
+
+    /// Stores a downloaded picture's or video's path on a status.
+    pub fn set_status_media_path(&self, id: &str, path: &Path) -> Result<()> {
+        let Some(mut status) = self.status(id)? else {
+            return Ok(());
+        };
+        let Some(media) = status_media_mut(&mut status.content) else {
+            return Ok(());
+        };
+        media.path = Some(path.to_owned());
+        self.put_status(&status)
+    }
+
+    /// Forgets statuses posted before `before` (unix seconds); their 24 hours
+    /// are up.
+    pub fn prune_statuses(&self, before: i64) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM statuses WHERE timestamp < ?1", params![before])?;
+        Ok(())
+    }
+
+    /// Forgets a status update its poster took back, and keeps it out should
+    /// it be delivered again.
+    pub fn remove_status(&self, id: &str) -> Result<()> {
+        let transaction = Batch::begin(&self.connection)?;
+        self.delete_message(STATUS_CHAT, id)?;
+        transaction.execute("DELETE FROM statuses WHERE id = ?1", params![id])?;
+        transaction.commit()
+    }
+
+    /// Whether a status update was taken back by its poster.
+    pub fn status_removed(&self, id: &str) -> Result<bool> {
+        self.message_removed(STATUS_CHAT, id)
+    }
+
+    /// Marks one status update as seen on this device.
+    pub fn mark_status_viewed(&self, id: &str) -> Result<()> {
+        self.connection
+            .execute("UPDATE statuses SET viewed = 1 WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    fn query_statuses(&self, sql: &str) -> Result<Vec<StatusUpdate>> {
+        let mut statement = self.connection.prepare(sql)?;
+        let rows = statement.query_map([], status_row)?;
         rows.collect()
     }
 
@@ -2555,6 +3927,36 @@ impl Archive {
         Ok(unarchive)
     }
 
+    /// The phone's "Disable link previews": `Some(true)` when it is on.
+    /// `None` until the phone has said.
+    pub fn link_previews_disabled(&self) -> Result<Option<bool>> {
+        Ok(self.meta(LINK_PREVIEWS_DISABLED)?.map(|value| value == "1"))
+    }
+
+    /// Records the phone's "Disable link previews" changed at `timestamp`
+    /// milliseconds, unless a newer change is stored, so a replayed snapshot
+    /// cannot undo it. Returns the setting in force.
+    pub fn set_link_previews_disabled_at(&self, disabled: bool, timestamp: i64) -> Result<bool> {
+        let stored = self
+            .meta(LINK_PREVIEWS_DISABLED_AT)?
+            .and_then(|value| value.parse::<i64>().ok());
+        if stored.is_some_and(|stored| stored > timestamp) {
+            return Ok(self.link_previews_disabled()?.unwrap_or(disabled));
+        }
+        // One statement, so a failed write leaves the previous pair intact.
+        self.connection.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2), (?3, ?4)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![
+                LINK_PREVIEWS_DISABLED,
+                if disabled { "1" } else { "0" },
+                LINK_PREVIEWS_DISABLED_AT,
+                timestamp.to_string()
+            ],
+        )?;
+        Ok(disabled)
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.connection.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2566,13 +3968,179 @@ impl Archive {
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         self.connection.execute_batch(
-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
+            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM cleared_calls; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM message_pins; DELETE FROM stickers; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
         )
     }
 }
 
+/// A stored saved name, unless it is only a phone number: history once filed
+/// WhatsApp's masked number (`+55∙∙∙∙∙∙∙∙12`) as one, hiding the profile name.
+fn saved_name(name: Option<String>) -> Option<String> {
+    name.filter(|name| !crate::model::is_number_only(name))
+}
+
+/// The file a status post downloads: its picture or its video.
+fn status_media(content: &Content) -> Option<&Media> {
+    match content {
+        Content::Image { media, .. } | Content::Video { media, .. } => Some(media),
+        _ => None,
+    }
+}
+
+fn status_media_mut(content: &mut Content) -> Option<&mut Media> {
+    match content {
+        Content::Image { media, .. } | Content::Video { media, .. } => Some(media),
+        _ => None,
+    }
+}
+
+/// Reads one `statuses` row.
+fn status_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StatusUpdate> {
+    let content: String = row.get(5)?;
+    Ok(StatusUpdate {
+        id: row.get(0)?,
+        sender: row.get(1)?,
+        sender_name: saved_name(row.get(2)?),
+        timestamp: row.get(3)?,
+        from_me: row.get::<_, i64>(4)? != 0,
+        content: serde_json::from_str(&content).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        background: row.get::<_, Option<i64>>(6)?.map(|value| value as u32),
+        viewed: row.get::<_, i64>(7)? != 0,
+        download_failed: row.get::<_, i64>(8)? != 0,
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Makes filing the message `id` fail, as a full disk would.
+    pub(crate) fn reject_message(archive: &super::Archive, id: &str) {
+        archive
+            .connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_message BEFORE INSERT ON messages WHEN NEW.id = '{id}'
+                 BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;"
+            ))
+            .unwrap();
+    }
+
+    /// Every row of the tables history fills, in insertion order, to tell
+    /// two archives apart.
+    pub(crate) fn dump(archive: &super::Archive) -> Vec<String> {
+        let mut rows = Vec::new();
+        for table in [
+            "chats",
+            "messages",
+            "contacts",
+            "group_receipts",
+            "lids",
+            "message_removals",
+            "pending_message_removals",
+            "chat_removals",
+            "meta",
+        ] {
+            let mut statement = archive
+                .connection
+                .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                .unwrap();
+            let columns = statement.column_count();
+            let table_rows = statement
+                .query_map([], |row| {
+                    let values: Vec<rusqlite::types::Value> = (0..columns)
+                        .map(|column| row.get(column))
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok(format!("{table}: {values:?}"))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.extend(table_rows);
+        }
+        rows
+    }
+
+    #[test]
+    fn a_batch_commits_its_writes_together() {
+        let archive = super::Archive::in_memory().unwrap();
+        archive.begin_batch().unwrap();
+        archive.ensure_chat("1@s.whatsapp.net", "One").unwrap();
+        archive.ensure_chat("2@s.whatsapp.net", "Two").unwrap();
+        assert!(archive.in_batch_for_test());
+        archive.end_batch().unwrap();
+        assert!(!archive.in_batch_for_test(), "nothing is left open");
+        assert!(archive.chat("1@s.whatsapp.net").unwrap().is_some());
+        assert!(archive.chat("2@s.whatsapp.net").unwrap().is_some());
+    }
+
+    /// A step that fails inside a batch rolls back alone, as it did when
+    /// it committed by itself, and the steps around it still land.
+    #[test]
+    fn a_failed_step_inside_a_batch_rolls_back_alone() {
+        let archive = super::Archive::in_memory().unwrap();
+        archive.ensure_chat("1@s.whatsapp.net", "One").unwrap();
+        archive
+            .insert_message(&message("1@s.whatsapp.net", "gone", 100, false), None)
+            .unwrap();
+        archive.begin_batch().unwrap();
+        archive.ensure_chat("2@s.whatsapp.net", "Two").unwrap();
+        // A nested batch of its own that fails half way.
+        set_message_deletion_failure(&archive, true);
+        assert!(
+            archive
+                .delete_message_aliases(&["1@s.whatsapp.net".into()], "gone")
+                .is_err()
+        );
+        set_message_deletion_failure(&archive, false);
+        archive.ensure_chat("3@s.whatsapp.net", "Three").unwrap();
+        archive.end_batch().unwrap();
+        assert!(!archive.in_batch_for_test());
+        assert!(archive.chat("2@s.whatsapp.net").unwrap().is_some());
+        assert!(archive.chat("3@s.whatsapp.net").unwrap().is_some());
+        assert!(
+            !archive.message_removed("1@s.whatsapp.net", "gone").unwrap(),
+            "the failed step's barrier rolled back with it"
+        );
+        assert!(
+            archive
+                .message("1@s.whatsapp.net", "gone")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_batch_that_cannot_commit_leaves_no_transaction_open() {
+        let archive = super::Archive::in_memory().unwrap();
+        archive.begin_batch().unwrap();
+        archive.ensure_chat("1@s.whatsapp.net", "One").unwrap();
+        // Something ended the transaction under the batch.
+        archive.connection.execute_batch("ROLLBACK").unwrap();
+        assert!(archive.end_batch().is_err());
+        assert!(!archive.in_batch_for_test());
+        archive.ensure_chat("2@s.whatsapp.net", "Two").unwrap();
+        assert!(archive.chat("2@s.whatsapp.net").unwrap().is_some());
+    }
+
+    /// Makes dropping a contact's saved name fail, as a full disk would.
+    pub(crate) fn set_contact_removal_failure(archive: &super::Archive, fail: bool) {
+        archive.connection.execute_batch(if fail {
+            "CREATE TRIGGER reject_contact_removal BEFORE UPDATE OF removed ON contacts WHEN NEW.removed BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;"
+        } else {
+            "DROP TRIGGER reject_contact_removal"
+        }).unwrap();
+    }
+
+    pub(crate) fn reject_archive_updates(archive: &super::Archive) {
+        archive.connection.execute_batch(
+            "CREATE TRIGGER reject_archive_update BEFORE UPDATE OF archived ON chats BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;"
+        ).unwrap();
+    }
+
     pub(crate) fn set_derived_update_failure(archive: &super::Archive, fail: bool) {
         archive.connection.execute_batch(if fail {
             "CREATE TRIGGER reject_derived_update BEFORE UPDATE OF content ON messages BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;"
@@ -2873,6 +4441,19 @@ pub(crate) mod tests {
             forwarded: false,
             thumbnail: None,
         }
+    }
+
+    /// A disappearing-timer notice as the worker files it, under the prefix
+    /// the archive's queries filter on, so a change to either fails a test.
+    pub(crate) fn timer_notice(chat: &str, suffix: &str, timestamp: i64) -> Message {
+        let mut notice = message(
+            chat,
+            &format!("{}{suffix}", crate::model::TIMER_NOTICE_PREFIX),
+            timestamp,
+            false,
+        );
+        notice.content = Content::DisappearingTimer { seconds: 86_400 };
+        notice
     }
 
     #[test]
@@ -3289,6 +4870,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clearing_a_chat_frees_its_pins() {
+        let chat = "1-2@g.us";
+        let by = Pinner {
+            by_me: false,
+            sender: "2@s.whatsapp.net".into(),
+        };
+        // Cleared whole, and with a message newer than the clear.
+        for newer in [false, true] {
+            let archive = Archive::in_memory().unwrap();
+            archive.ensure_chat(chat, "Fixture").unwrap();
+            for id in ["a", "b", "c"] {
+                archive
+                    .insert_message(&message(chat, id, 100, false), None)
+                    .unwrap();
+                archive.pin_from(chat, id, 110, 9_000, &by).unwrap();
+            }
+            if newer {
+                archive
+                    .insert_message(&message(chat, "d", 300, false), None)
+                    .unwrap();
+            }
+            archive.remove_chat_through(chat, 200, false).unwrap();
+            assert!(archive.pinned_ids(chat, 400).unwrap().is_empty());
+            // History brings the cleared messages' pins again.
+            for id in ["a", "b", "c"] {
+                assert!(!archive.pin_from(chat, id, 110, 9_000, &by).unwrap());
+            }
+            if !newer {
+                archive
+                    .insert_message(&message(chat, "d", 300, false), None)
+                    .unwrap();
+            }
+            assert!(!archive.pin_full(chat, "d", 400).unwrap());
+            assert!(archive.pin(chat, "d", 310, 9_000).unwrap());
+            archive.remove_chat_through(chat, 250, false).unwrap();
+            assert!(archive.pinned_ids(chat, 400).unwrap().contains("d"));
+        }
+    }
+
+    #[test]
     fn an_older_pin_does_not_undo_a_newer_unpin() {
         let archive = Archive::in_memory().unwrap();
         archive.ensure_chat("1@s.whatsapp.net", "Fixture").unwrap();
@@ -3421,7 +5042,7 @@ pub(crate) mod tests {
         let hits = archive.search_messages("ENGINE", 10).expect("search");
         let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
         assert_eq!(ids, vec!["m2", "m1"]);
-        // Escape LIKE wildcards from the search query.
+        // Punctuation in the search query is text.
         let hits = archive.search_messages("100%", 10).expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m2");
@@ -3442,6 +5063,107 @@ pub(crate) mod tests {
         let hits = archive.search_messages("e", 1).expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m3", "newest first");
+    }
+
+    /// Checks that the archive's search ignores accents and case beyond
+    /// ASCII, on both sides, as the chat list's search does.
+    #[test]
+    fn search_ignores_accents_and_case() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        for (id, timestamp, text) in [
+            ("m1", 10, "Você vem amanhã?"),
+            ("m2", 20, "A AÇÃO começa às seis"),
+            ("m3", 30, "Cafe\u{301} da manhã"),
+            ("m4", 40, "Nada a ver"),
+        ] {
+            let mut row = message(chat, id, timestamp, false);
+            row.content = Content::text(text);
+            archive.insert_message(&row, None).expect("insert");
+        }
+        let ids =
+            |hits: Vec<Message>| -> Vec<String> { hits.into_iter().map(|hit| hit.id).collect() };
+        for (typed, expected) in [
+            ("voce", vec!["m1"]),
+            ("VOCÊ", vec!["m1"]),
+            ("acao", vec!["m2"]),
+            ("ação", vec!["m2"]),
+            ("café", vec!["m3"]),
+            ("manha", vec!["m3", "m1"]),
+            ("as seis", vec!["m2"]),
+            // Every word has to be there, in any order.
+            ("amanha voce", vec!["m1"]),
+            ("manha  cafe", vec!["m3"]),
+            ("voce cafe", vec![]),
+        ] {
+            assert_eq!(
+                ids(archive.search_messages(typed, 10).expect("search")),
+                expected,
+                "global search for {typed:?}"
+            );
+            assert_eq!(
+                ids(archive
+                    .search_chat_messages(chat, typed, None, None, 10)
+                    .expect("search")),
+                expected,
+                "chat search for {typed:?}"
+            );
+        }
+        // A lone accent folds to nothing, and matches nothing rather than
+        // every message.
+        assert!(
+            archive
+                .search_messages("\u{301}", 10)
+                .expect("search")
+                .is_empty()
+        );
+        assert!(
+            archive
+                .search_chat_messages(chat, "\u{301}", None, None, 10)
+                .expect("search")
+                .is_empty()
+        );
+    }
+
+    /// Short words sit inside many longer ones, so newer messages that only
+    /// hold the pieces must not push the phrase typed past the limit.
+    #[test]
+    fn the_phrase_typed_comes_before_newer_messages_with_its_words() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        let insert = |id: &str, timestamp: i64, text: &str| {
+            let mut row = message(chat, id, timestamp, false);
+            row.content = Content::text(text);
+            archive.insert_message(&row, None).expect("insert");
+        };
+        insert("spaced", 0, "Te\n  amo");
+        insert("older", 1, "Eu te amo");
+        insert("newer", 2, "TE AMO!");
+        for minute in 0..60 {
+            insert(&format!("m{minute}"), 10 + minute, "Gente, vamos almoçar?");
+        }
+        let expected: Vec<String> = ["newer", "older", "spaced"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain((13..60).rev().map(|minute| format!("m{minute}")))
+            .collect();
+        let ids =
+            |hits: Vec<Message>| -> Vec<String> { hits.into_iter().map(|hit| hit.id).collect() };
+        for typed in ["te amo", "  Té   AMO "] {
+            assert_eq!(
+                ids(archive.search_messages(typed, 50).expect("search")),
+                expected,
+                "search for {typed:?}"
+            );
+        }
+        // The other order is no phrase of theirs: newest first throughout.
+        let hits = ids(archive.search_messages("amo te", 50).expect("search"));
+        assert_eq!(hits[0], "m59");
+        // One chat's search stops at its limit, so it stays newest first.
+        let hits = archive.search_chat_messages(chat, "te amo", None, None, 50);
+        assert_eq!(ids(hits.expect("search"))[0], "m59");
     }
 
     #[test]
@@ -3530,6 +5252,104 @@ pub(crate) mod tests {
         assert_eq!(
             archive.ephemeral_expiration(chat).expect("expiration"),
             Some(604_800)
+        );
+    }
+
+    #[test]
+    fn ephemeral_setting_in_milliseconds_does_not_block_later_changes() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+
+        // The phone can report the setting time in milliseconds.
+        assert!(
+            archive
+                .set_ephemeral(chat, 604_800, 1_795_455_896_000)
+                .expect("ms")
+        );
+        assert!(
+            archive
+                .set_ephemeral(chat, 0, 1_795_466_124)
+                .expect("newer")
+        );
+        assert_eq!(
+            archive.ephemeral_expiration(chat).expect("expiration"),
+            Some(0)
+        );
+        assert!(
+            !archive
+                .set_ephemeral(chat, 86_400, 1_795_455_000_000)
+                .expect("older ms")
+        );
+        assert_eq!(
+            archive.ephemeral_expiration(chat).expect("expiration"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn merging_a_privacy_id_keeps_its_newer_timer_over_a_millisecond_one() {
+        let archive = Archive::in_memory().expect("opens");
+        let phone = "1@s.whatsapp.net";
+        let lid = "9@lid";
+        archive.ensure_chat(phone, "Ada").expect("phone chat");
+        archive.ensure_chat(lid, "Ada").expect("lid chat");
+        // The phone-number row holds an older time in milliseconds.
+        archive
+            .connection
+            .execute(
+                "UPDATE chats SET ephemeral_expiration = 604800,
+                 ephemeral_setting_timestamp = 1795455896000 WHERE id = ?1",
+                params![phone],
+            )
+            .expect("seed");
+        assert!(archive.set_ephemeral(lid, 0, 1_795_466_124).expect("newer"));
+
+        archive.put_lid("9", "1").expect("merge");
+
+        assert_eq!(
+            archive.ephemeral_expiration(phone).expect("expiration"),
+            Some(0)
+        );
+        let stored: Option<i64> = archive
+            .connection
+            .query_row(
+                "SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1",
+                params![phone],
+                |row| row.get(0),
+            )
+            .expect("timestamp");
+        assert_eq!(stored, Some(1_795_466_124));
+    }
+
+    #[test]
+    fn a_stored_millisecond_setting_does_not_block_later_changes() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        // Archives written before the fix may hold a millisecond time.
+        archive
+            .connection
+            .execute(
+                "UPDATE chats SET ephemeral_expiration = 604800,
+                 ephemeral_setting_timestamp = 1795455896000 WHERE id = ?1",
+                params![chat],
+            )
+            .expect("seed");
+
+        assert!(
+            !archive
+                .set_ephemeral(chat, 86_400, 1_795_455_000)
+                .expect("older")
+        );
+        assert!(
+            archive
+                .set_ephemeral(chat, 0, 1_795_466_124)
+                .expect("newer")
+        );
+        assert_eq!(
+            archive.ephemeral_expiration(chat).expect("expiration"),
+            Some(0)
         );
     }
 
@@ -3644,6 +5464,114 @@ pub(crate) mod tests {
 
         let loaded = archive.chat(chat).expect("chat row").expect("a chat");
         assert_eq!(loaded.disappearing_timer(), Some(86_400));
+    }
+
+    /// The system row a timer change leaves is stored as structured content
+    /// and reloads as the same variant, not as prose; search never matches it.
+    #[test]
+    fn a_timer_notice_round_trips_and_stays_out_of_search() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        let mut notice = message(chat, "timer", 100, false);
+        notice.content = Content::DisappearingTimer { seconds: 604_800 };
+        archive.insert_message(&notice, None).expect("insert");
+
+        let loaded = archive
+            .message(chat, "timer")
+            .expect("reads")
+            .expect("exists");
+        assert_eq!(
+            loaded.content,
+            Content::DisappearingTimer { seconds: 604_800 }
+        );
+        assert_eq!(loaded.summary(), "Disappearing messages: 7 days");
+        assert!(
+            archive
+                .search_messages("Disappearing", 10)
+                .expect("search")
+                .is_empty(),
+            "a timer notice is not searchable"
+        );
+        // A date-only search in the chat (an empty needle) is not a text
+        // search: the notice must be kept out of it as well, or it shows as a
+        // result nothing can scroll to.
+        archive
+            .insert_message(&message(chat, "hello", 150, false), None)
+            .expect("insert");
+        let found: Vec<String> = archive
+            .search_chat_messages(chat, "", Some(0), Some(200), 10)
+            .expect("search")
+            .into_iter()
+            .map(|message| message.id)
+            .collect();
+        assert_eq!(found, vec!["hello"], "only real messages are listed");
+    }
+
+    #[test]
+    fn reading_a_chat_uses_the_latest_real_message_not_a_timer_notice() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        archive
+            .insert_message(&message(chat, "real", 100, false), None)
+            .expect("real message");
+        let notice = timer_notice(chat, "change", 300);
+        archive.insert_message(&notice, None).expect("timer notice");
+
+        archive.mark_read(chat).expect("read");
+
+        assert_eq!(
+            archive.read_through(chat).expect("read position"),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn a_zero_unread_snapshot_does_not_read_through_a_timer_notice() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        archive
+            .insert_message(&message(chat, "real", 100, false), None)
+            .expect("real message");
+        let notice = timer_notice(chat, "change", 300);
+        archive.insert_message(&notice, None).expect("timer notice");
+        archive.bump_unread(chat).expect("unread");
+
+        archive
+            .mark_history_read_through(chat, 300)
+            .expect("history snapshot");
+
+        assert_eq!(
+            archive.read_through(chat).expect("read position"),
+            Some(100)
+        );
+        assert_eq!(archive.chat(chat).expect("chat").unwrap().unread, 0);
+    }
+
+    /// A timer notice is not a message the reader owes a receipt for, and it
+    /// must not keep a chat looking unread after the real message was read.
+    #[test]
+    fn a_timer_notice_does_not_keep_a_chat_unread() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        archive
+            .insert_message(&message(chat, "real", 100, false), None)
+            .expect("insert");
+        let notice = timer_notice(chat, "x", 200);
+        archive.insert_message(&notice, None).expect("insert");
+
+        // The id path counts only the real incoming messages after the read.
+        archive.bump_unread(chat).expect("bump");
+        archive.mark_read_to(chat, "real").expect("read");
+        assert_eq!(archive.chat(chat).expect("chat").expect("exists").unread, 0);
+
+        // The timestamp path counts the same way.
+        archive.bump_unread(chat).expect("bump");
+        archive.mark_read_through(chat, 100).expect("read through");
+        assert_eq!(archive.chat(chat).expect("chat").expect("exists").unread, 0);
     }
 
     /// An archive from before group editing learns who may edit a group's
@@ -3779,6 +5707,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn link_preview_setting_newest_wins() {
+        let archive = Archive::in_memory().unwrap();
+        assert_eq!(archive.link_previews_disabled().unwrap(), None);
+        assert!(archive.set_link_previews_disabled_at(true, 200).unwrap());
+        assert_eq!(archive.link_previews_disabled().unwrap(), Some(true));
+        // A replayed older change does not undo it; a newer one does.
+        assert!(archive.set_link_previews_disabled_at(false, 100).unwrap());
+        assert_eq!(archive.link_previews_disabled().unwrap(), Some(true));
+        assert!(!archive.set_link_previews_disabled_at(false, 300).unwrap());
+        assert_eq!(archive.link_previews_disabled().unwrap(), Some(false));
+    }
+
+    #[test]
     fn the_phones_keep_chats_archived_applies_in_timestamp_order() {
         let archive = Archive::in_memory().unwrap();
         assert_eq!(archive.unarchive_chats().unwrap(), None);
@@ -3820,6 +5761,143 @@ pub(crate) mod tests {
         assert_eq!(chat.muted_until, None);
         assert!(!chat.pinned);
         assert_eq!(chat.pinned_at, 0);
+    }
+
+    #[test]
+    fn a_deleted_chats_mute_survives_its_return() {
+        let archive = Archive::in_memory().unwrap();
+        let id = "1@s.whatsapp.net";
+        archive.ensure_chat(id, "Fixture").unwrap();
+        archive.set_muted_at(id, Some(0), 200).unwrap();
+        archive.delete_chat(id).unwrap();
+        assert!(archive.chat(id).unwrap().is_none());
+        // Writing again recreates the row, still muted.
+        archive.ensure_chat(id, "Fixture").unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, Some(0));
+        // A newer unmute still wins over the restored mute, and that unmute
+        // survives a deletion of its own.
+        archive.set_muted_at(id, None, 300).unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, None);
+        archive.delete_chat(id).unwrap();
+        archive.ensure_chat(id, "Fixture").unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, None);
+    }
+
+    #[test]
+    fn a_recreated_chat_takes_its_stored_mute_over_stale_history() {
+        let archive = Archive::in_memory().unwrap();
+        let id = "1@s.whatsapp.net";
+        archive.ensure_chat(id, "Fixture").unwrap();
+        archive.set_muted_at(id, Some(0), 200).unwrap();
+        archive.delete_chat(id).unwrap();
+        // History replay creates the row without a mute of its own.
+        archive
+            .upsert_chat(&Chat::new(id.into(), "History name".into()))
+            .unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, Some(0));
+        // An unmute newer than the restored mute survives a deletion, and a
+        // versionless history snapshot does not bring the old mute back.
+        archive.set_muted_at(id, None, 300).unwrap();
+        archive.delete_chat(id).unwrap();
+        let mut history = Chat::new(id.into(), "History name".into());
+        history.muted_until = Some(0);
+        archive.upsert_chat(&history).unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, None);
+    }
+
+    #[test]
+    fn clearing_a_chat_keeps_it_muted() {
+        let archive = Archive::in_memory().unwrap();
+        let id = "1@s.whatsapp.net";
+        archive.ensure_chat(id, "Fixture").unwrap();
+        archive.set_muted_at(id, Some(0), 200).unwrap();
+        archive.clear_chat(id).unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, Some(0));
+    }
+
+    #[test]
+    fn a_history_mute_survives_deletion_without_a_timestamp() {
+        let archive = Archive::in_memory().unwrap();
+        let id = "1@s.whatsapp.net";
+        // A chat muted only by history has no mute version of its own.
+        let mut history = Chat::new(id.into(), "Fixture".into());
+        history.muted_until = Some(0);
+        archive.upsert_chat(&history).unwrap();
+        archive.delete_chat(id).unwrap();
+        // A later history chunk with no mute field must not bring it back loud.
+        archive
+            .upsert_chat(&Chat::new(id.into(), "Fixture".into()))
+            .unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, Some(0));
+        // A newer explicit unmute still wins.
+        archive.set_muted_at(id, None, 300).unwrap();
+        assert_eq!(archive.chat(id).unwrap().unwrap().muted_until, None);
+    }
+
+    #[test]
+    fn a_removed_chats_mute_follows_its_privacy_id_to_the_phone_number() {
+        let archive = Archive::in_memory().unwrap();
+        let lid = "42@lid";
+        let phone = "15550000000@s.whatsapp.net";
+        // The chat is muted and deleted under its phone number.
+        archive.ensure_chat(phone, "Fixture").unwrap();
+        archive.set_muted_at(phone, Some(0), 200).unwrap();
+        archive.delete_chat(phone).unwrap();
+        // A message arrives under its privacy id before the mapping is known,
+        // which files that id as a new, unmuted chat.
+        archive.ensure_chat(lid, "Fixture").unwrap();
+        archive.put_lid("42", "15550000000").unwrap();
+        assert_eq!(archive.chat(phone).unwrap().unwrap().muted_until, Some(0));
+        // A newer explicit unmute under the phone number wins over the saved
+        // mute when the merge meets it again.
+        archive.set_muted_at(phone, None, 300).unwrap();
+        archive.delete_chat(phone).unwrap();
+        archive.put_lid("42", "15550000000").unwrap();
+        archive.ensure_chat(phone, "Fixture").unwrap();
+        assert_eq!(archive.chat(phone).unwrap().unwrap().muted_until, None);
+    }
+
+    #[test]
+    fn a_privacy_id_merge_keeps_the_newer_removal_cutoff() {
+        let archive = Archive::in_memory().unwrap();
+        let phone = "15550000000@s.whatsapp.net";
+        archive.remove_chat_through(phone, 100, false).unwrap();
+        archive.remove_chat_through("42@lid", 200, false).unwrap();
+        archive.put_lid("42", "15550000000").unwrap();
+        assert_eq!(archive.removal_point(phone).unwrap(), Some(200));
+    }
+
+    #[test]
+    fn a_privacy_id_merge_reports_a_restored_mute() {
+        let archive = Archive::in_memory().unwrap();
+        let lid = "42@lid";
+        let phone = "15550000000@s.whatsapp.net";
+        archive.ensure_chat(lid, "Fixture").unwrap();
+        archive.set_muted_at(lid, Some(0), 200).unwrap();
+        archive.delete_chat(lid).unwrap();
+        // The phone-number chat exists and is not muted.
+        archive.ensure_chat(phone, "Fixture").unwrap();
+        assert!(
+            archive.put_lid("42", "15550000000").unwrap(),
+            "restoring the mute is a change the chat list must hear about"
+        );
+        assert_eq!(archive.chat(phone).unwrap().unwrap().muted_until, Some(0));
+    }
+
+    #[test]
+    fn a_privacy_id_merge_keeps_the_live_state_at_the_saved_timestamp() {
+        let archive = Archive::in_memory().unwrap();
+        let phone = "15550000000@s.whatsapp.net";
+        archive.ensure_chat(phone, "Fixture").unwrap();
+        archive.set_muted_at(phone, Some(0), 200).unwrap();
+        archive.delete_chat(phone).unwrap();
+        archive.ensure_chat(phone, "Fixture").unwrap();
+        // An explicit unmute at the saved timestamp is the live state.
+        archive.set_muted_at(phone, None, 200).unwrap();
+        assert_eq!(archive.chat(phone).unwrap().unwrap().muted_until, None);
+        archive.ensure_chat("42@lid", "Fixture").unwrap();
+        archive.put_lid("42", "15550000000").unwrap();
+        assert_eq!(archive.chat(phone).unwrap().unwrap().muted_until, None);
     }
 
     /// Builds a chat with rows in every chat-scoped table: a text message, a
@@ -3944,6 +6022,107 @@ pub(crate) mod tests {
         chat.to_owned()
     }
 
+    #[test]
+    fn a_revoked_message_lets_go_of_its_protobuf_and_its_own_files() {
+        let archive = Archive::in_memory().expect("archive");
+        let chat = "peer@s.whatsapp.net";
+        archive.ensure_chat(chat, "Somebody").expect("chat");
+        let image = |id: &str, file: &str| {
+            let mut row = message(chat, id, 100, false);
+            row.content = Content::Image {
+                motion: None,
+                caption: None,
+                media: crate::model::Media {
+                    mime: "image/jpeg".into(),
+                    size: 1,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: None,
+                    state: crate::model::MediaState::Idle,
+                },
+            };
+            row.thumbnail = Some(vec![1, 2, 3]);
+            archive.insert_message(&row, Some(b"raw")).expect("insert");
+            archive
+                .set_media_path(chat, id, Path::new(file))
+                .expect("media path");
+        };
+        image("own", "own.jpg");
+        archive
+            .put_motion_clip(chat, "own", chat, b"clip")
+            .expect("motion clip");
+        // A forward made here points at the file its original downloaded.
+        image("original", "shared.jpg");
+        image("forward", "shared.jpg");
+        let here = [chat.to_owned()];
+        assert_eq!(
+            archive.files_only_in(&here, "own").unwrap(),
+            vec![PathBuf::from("own.jpg")]
+        );
+        assert!(archive.files_only_in(&here, "original").unwrap().is_empty());
+
+        assert!(
+            archive
+                .set_content(chat, "own", &Content::Revoked, false)
+                .unwrap()
+        );
+        assert_eq!(archive.raw(chat, "own").unwrap(), None);
+        assert_eq!(archive.motion_clip(chat, "own").unwrap(), None);
+        let revoked = archive.message(chat, "own").unwrap().unwrap();
+        assert!(matches!(revoked.content, Content::Revoked));
+        assert_eq!(revoked.thumbnail, None);
+        assert!(archive.files_only_in(&here, "own").unwrap().is_empty());
+        // An edit keeps them.
+        let edited = Content::text("edited".to_owned());
+        assert!(archive.set_content(chat, "forward", &edited, true).unwrap());
+        assert_eq!(
+            archive.raw(chat, "forward").unwrap().as_deref(),
+            Some(&b"raw"[..])
+        );
+        assert!(
+            archive
+                .message(chat, "forward")
+                .unwrap()
+                .unwrap()
+                .thumbnail
+                .is_some()
+        );
+
+        archive.delete_message(chat, "forward").expect("delete");
+        assert_eq!(
+            archive.files_only_in(&here, "original").unwrap(),
+            vec![PathBuf::from("shared.jpg")]
+        );
+        // A carousel card's picture counts as a use too.
+        archive
+            .insert_message(&message(chat, "carousel", 300, false), None)
+            .expect("insert");
+        archive
+            .connection
+            .execute(
+                "UPDATE messages SET content = json_set(content, '$.card',
+                     json('{\"carousel\": [{\"image\": {\"path\": \"shared.jpg\"}}]}'))
+                 WHERE chat = ?1 AND id = 'carousel'",
+                params![chat],
+            )
+            .expect("carousel card");
+        assert!(archive.files_only_in(&here, "original").unwrap().is_empty());
+        assert!(archive.file_in_use(Path::new("shared.jpg")).unwrap());
+        assert!(!archive.file_in_use(Path::new("own.jpg")).unwrap());
+        // So does an audio sticker's sound.
+        archive
+            .connection
+            .execute(
+                "UPDATE messages SET content = json_set(content, '$.audio',
+                     json('{\"path\": \"sound.ogg\"}'))
+                 WHERE chat = ?1 AND id = 'carousel'",
+                params![chat],
+            )
+            .expect("sticker sound");
+        assert!(archive.file_in_use(Path::new("sound.ogg")).unwrap());
+    }
+
     /// Every table keyed by chat besides `chats` itself.
     const CHAT_TABLES: [&str; 8] = [
         "messages",
@@ -3965,6 +6144,30 @@ pub(crate) mod tests {
                 |row| row.get(0),
             )
             .expect("count")
+    }
+
+    /// The clip travels as a message of its own, so it can arrive again after
+    /// the photo was deleted for everyone.
+    #[test]
+    fn a_deleted_photo_takes_no_clip_back() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Fixture").unwrap();
+        archive
+            .insert_message(&message(chat, "photo", 100, false), None)
+            .unwrap();
+        archive
+            .put_motion_clip(chat, "photo", chat, b"clip")
+            .unwrap();
+        archive
+            .set_content(chat, "photo", &Content::Revoked, false)
+            .unwrap();
+        assert!(
+            !archive
+                .put_motion_clip(chat, "photo", chat, b"clip")
+                .unwrap()
+        );
+        assert_eq!(archive.motion_clip(chat, "photo").unwrap(), None);
     }
 
     #[test]
@@ -4158,6 +6361,143 @@ pub(crate) mod tests {
                 .messages(&chat, None, 50)
                 .expect("messages")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn clearing_a_chat_keeps_starred_messages_and_their_media() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Somebody").expect("chat");
+        let image = |id: &str, ts: i64, file: &str| {
+            let mut row = message(chat, id, ts, false);
+            row.content = Content::Image {
+                motion: None,
+                caption: None,
+                media: crate::model::Media {
+                    mime: "image/jpeg".into(),
+                    size: 1,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: None,
+                    state: crate::model::MediaState::Idle,
+                },
+            };
+            archive.insert_message(&row, None).expect("insert");
+            archive
+                .set_media_path(chat, id, Path::new(file))
+                .expect("media path");
+        };
+        image("normal", 100, "/cache/zapfast/media/normal.jpg");
+        image("starred", 200, "/cache/zapfast/media/starred.jpg");
+        archive
+            .insert_message(&message(chat, "unstarred", 300, false), None)
+            .expect("insert");
+        archive.star(chat, "starred", 210).expect("star");
+        archive.star(chat, "unstarred", 310).expect("star");
+        archive.unstar(chat, "unstarred", 320).expect("unstar");
+        archive.set_unread(chat, 3).expect("unread");
+        archive
+            .connection
+            .execute(
+                "INSERT INTO drafts (chat, text, updated_at) VALUES (?1, 'unsent', 300)",
+                params![chat],
+            )
+            .expect("draft");
+
+        let removed = archive
+            .clear_chat_through(chat, 300, false)
+            .expect("clear keeping starred");
+        assert!(removed.existed);
+        assert_eq!(
+            removed.media,
+            vec![PathBuf::from("/cache/zapfast/media/normal.jpg")]
+        );
+        let remaining: Vec<String> = archive
+            .messages(chat, None, 50)
+            .expect("messages")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(remaining, ["starred"]);
+        assert!(
+            archive
+                .starred_ids(chat)
+                .expect("stars")
+                .contains("starred")
+        );
+        assert_eq!(archive.removal_point(chat).expect("barrier"), Some(300));
+        assert_eq!(rows(&archive, "drafts", chat), 0);
+        let row = archive.chat(chat).expect("chat").expect("still listed");
+        assert_eq!(row.unread, 0);
+        assert!(row.last.is_some());
+
+        // An earlier delete_starred=true cutoff (100) must not delete the
+        // starred message at 200 even though the replay barrier stays at 300.
+        let earlier = archive
+            .clear_chat_through(chat, 100, true)
+            .expect("earlier delete_starred clear");
+        assert!(earlier.media.is_empty());
+        assert_eq!(archive.removal_point(chat).expect("barrier"), Some(300));
+        assert_eq!(
+            archive
+                .messages(chat, None, 50)
+                .expect("messages")
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            ["starred"]
+        );
+
+        // Phone clear with delete_starred=true through 300 removes the remaining starred message too.
+        let removed_all = archive
+            .clear_chat_through(chat, 300, true)
+            .expect("clear deleting starred");
+        assert!(removed_all.existed);
+        assert_eq!(
+            removed_all.media,
+            vec![PathBuf::from("/cache/zapfast/media/starred.jpg")]
+        );
+        assert!(
+            archive
+                .messages(chat, None, 50)
+                .expect("messages")
+                .is_empty()
+        );
+        assert!(archive.starred_ids(chat).expect("stars").is_empty());
+        assert!(
+            archive
+                .chat(chat)
+                .expect("chat")
+                .expect("still listed")
+                .last
+                .is_none()
+        );
+
+        // Mapping a LID chat to its phone chat preserves starred messages
+        // retained behind the LID chat's clear cutoff.
+        let lid = "77@lid";
+        let phone = "5511999990000@s.whatsapp.net";
+        archive.ensure_chat(lid, "Ada").expect("lid chat");
+        archive
+            .insert_message(&message(lid, "m100", 100, false), None)
+            .expect("insert");
+        archive.star(lid, "m100", 110).expect("star");
+        archive.clear_chat_through(lid, 200, false).expect("clear");
+        archive.put_lid("77", "5511999990000").expect("put_lid");
+        let moved: Vec<String> = archive
+            .messages(phone, None, 50)
+            .expect("phone messages")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(moved, ["m100"]);
+        assert!(
+            archive
+                .starred_ids(phone)
+                .expect("phone stars")
+                .contains("m100")
         );
     }
 
@@ -4421,6 +6761,7 @@ pub(crate) mod tests {
                 full_name: None,
                 first_name: None,
                 push_name: Some("~slavic".into()),
+                saved: false,
             })
             .expect("stores");
         archive
@@ -4429,6 +6770,7 @@ pub(crate) mod tests {
                 full_name: Some("Slavic".into()),
                 first_name: None,
                 push_name: None,
+                saved: false,
             })
             .expect("renames");
         let stored = archive.contact(id).expect("reads").expect("exists");
@@ -4443,6 +6785,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_masked_number_is_no_saved_name() {
+        let archive = Archive::in_memory().expect("opens");
+        let id = "554100000046@s.whatsapp.net";
+        archive
+            .upsert_contact(&Contact {
+                id: id.into(),
+                full_name: Some(
+                    "+55\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}46".into(),
+                ),
+                first_name: None,
+                push_name: Some("Janderson".into()),
+                saved: false,
+            })
+            .expect("stores");
+        let stored = archive.contact(id).expect("reads").expect("exists");
+        assert_eq!(stored.full_name, None);
+        assert_eq!(stored.display_name(), Some("Janderson"));
+        let listed = archive.contacts().expect("lists");
+        assert_eq!(listed[0].full_name, None);
+    }
+
+    #[test]
     fn a_first_name_travels_with_its_saved_name() {
         let archive = Archive::in_memory().expect("opens");
         let id = "491700000002@s.whatsapp.net";
@@ -4451,6 +6815,7 @@ pub(crate) mod tests {
             full_name: full.map(Into::into),
             first_name: first.map(Into::into),
             push_name: push.map(Into::into),
+            saved: false,
         };
         let first_name = || {
             archive
@@ -5132,6 +7497,42 @@ pub(crate) mod tests {
         assert_eq!(archive.chat(chat).expect("chat").expect("exists").unread, 0);
     }
 
+    /// The local rows ZapFast invents (call entries, disappearing-timer
+    /// notices) have no counterpart on the phone: a receipt for their id would
+    /// name a message the phone never sent, and a history anchor for one would
+    /// ask for something it does not hold.
+    #[test]
+    fn synthetic_rows_stay_out_of_receipts_and_history_anchors() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "A").expect("chat");
+        let call = format!("{}1", crate::model::CALL_ENTRY_PREFIX);
+        let notice = format!("{}1", crate::model::TIMER_NOTICE_PREFIX);
+        for (id, at) in [(call.as_str(), 40), (notice.as_str(), 50)] {
+            archive
+                .insert_message(&message(chat, id, at, false), None)
+                .expect("insert");
+        }
+        archive
+            .insert_message(&message(chat, "m1", 100, false), None)
+            .expect("insert");
+        archive
+            .insert_message(&message(chat, "m2", 200, false), None)
+            .expect("insert");
+        assert_eq!(
+            archive.oldest(chat).expect("oldest").expect("row").id,
+            "m1",
+            "the phone-history anchor is a real message"
+        );
+        let ids: Vec<String> = archive
+            .unread_incoming(chat, 10)
+            .expect("ids")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec!["m2", "m1"], "receipts name only real messages");
+    }
+
     #[test]
     fn marked_unread_stays_a_dot_until_read_or_a_real_count() {
         let archive = Archive::in_memory().expect("opens");
@@ -5308,6 +7709,119 @@ pub(crate) mod tests {
         assert_eq!(reread.content, updated.content);
     }
 
+    /// What `unread_mention` returned when it read every message in the
+    /// window.
+    fn unread_mention_by_reading(
+        archive: &Archive,
+        chat: &str,
+        unread: u32,
+        ours: &[&str],
+    ) -> Option<String> {
+        let mut statement = archive
+            .connection
+            .prepare(
+                "SELECT id, mentions FROM messages WHERE chat = ?1 AND from_me = 0
+                 AND id NOT LIKE 'zapfast-timer-%'
+                 ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC,
+                          rowid DESC
+                 LIMIT ?2",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map(params![chat, unread], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        let mut oldest = None;
+        for row in rows {
+            let (id, mentions) = row.unwrap();
+            let mentions: Vec<crate::model::MentionRef> =
+                serde_json::from_str(&mentions).unwrap_or_default();
+            if mentions
+                .iter()
+                .any(|mention| crate::mentions::names_us(mention, ours))
+            {
+                oldest = Some(id);
+            }
+        }
+        oldest
+    }
+
+    /// The indexed lookup agrees with reading every unread message, with many
+    /// messages to a second, history order, our own messages and timer
+    /// notices mixed in.
+    #[test]
+    fn the_indexed_unread_mention_matches_reading_every_message() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1-3@g.us";
+        archive.ensure_chat(chat, "Club").expect("chat");
+        let me = "15550001111@s.whatsapp.net";
+        let ours = [me];
+        let ping = crate::model::MentionRef {
+            user: "15550001111".into(),
+            id: me.into(),
+        };
+        let other = crate::model::MentionRef {
+            user: "15550002222".into(),
+            id: "15550002222@s.whatsapp.net".into(),
+        };
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let count = 400;
+        for n in 0..count {
+            let id = if next(25) == 0 {
+                format!("zapfast-timer-{n}")
+            } else {
+                format!("m{n}")
+            };
+            let mut row = message(chat, &id, 1_000 + next(80) as i64, next(5) == 0);
+            row.mentions = match next(6) {
+                0 => vec![ping.clone()],
+                1 => vec![other.clone()],
+                _ => Vec::new(),
+            };
+            row.history_order = (next(3) == 0).then(|| next(1_000) as i64);
+            archive.insert_message(&row, None).expect("insert");
+        }
+        let mut found = 0;
+        for unread in 0..=count + 5 {
+            let indexed = archive.unread_mention(chat, unread, &ours).unwrap();
+            assert_eq!(
+                indexed,
+                unread_mention_by_reading(&archive, chat, unread, &ours),
+                "{unread} unread"
+            );
+            found += usize::from(indexed.is_some());
+        }
+        assert!(found > 300, "the mentions were found: {found}");
+    }
+
+    /// Counting out the unread window reads the index alone.
+    #[test]
+    fn the_unread_window_is_counted_on_the_index() {
+        let archive = Archive::in_memory().expect("opens");
+        for query in [UNREAD_WINDOW_START, UNREAD_NEWER_THAN] {
+            let plan: Vec<String> = archive
+                .connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap()
+                .query_map(params!["1-3@g.us", 5], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("COVERING INDEX messages_incoming")),
+                "{query}: {plan:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_oldest_unread_mention_of_us_is_found() {
         let archive = Archive::in_memory().expect("opens");
@@ -5365,6 +7879,323 @@ pub(crate) mod tests {
             .expect("insert");
         assert_eq!(archive.raw(chat, "m1").expect("raw"), Some(vec![1, 2, 3]));
     }
+
+    #[test]
+    fn a_privacy_id_merge_keeps_a_download_and_a_deletion_from_either_copy() {
+        let archive = Archive::in_memory().unwrap();
+        let (phone, lid) = ("1@s.whatsapp.net", "9@lid");
+        let photo = || Content::Image {
+            motion: None,
+            caption: None,
+            media: crate::model::Media {
+                mime: "image/jpeg".into(),
+                size: 10,
+                width: None,
+                height: None,
+                album: None,
+                path: None,
+                state: Default::default(),
+            },
+        };
+        archive.ensure_chat(phone, "Fixture").unwrap();
+        archive.ensure_chat(lid, "Fixture").unwrap();
+        for chat in [phone, lid] {
+            for (id, content) in [("photo", photo()), ("gone", Content::text("Hello fixture"))] {
+                let row = Message {
+                    content,
+                    ..message(chat, id, 100, false)
+                };
+                archive.insert_message(&row, None).unwrap();
+            }
+        }
+        archive
+            .set_media_path(lid, "photo", Path::new("C:/fixture/lid.jpg"))
+            .unwrap();
+        archive
+            .set_content(lid, "gone", &Content::Revoked, false)
+            .unwrap();
+
+        archive.put_lid("9", "1").unwrap();
+
+        let photo = archive.message(phone, "photo").unwrap().unwrap();
+        assert_eq!(
+            photo
+                .content
+                .media()
+                .and_then(|media| media.path.as_deref()),
+            Some(Path::new("C:/fixture/lid.jpg"))
+        );
+        assert_eq!(
+            archive.message(phone, "gone").unwrap().unwrap().content,
+            Content::Revoked
+        );
+    }
+    /// A privacy-id chat and its phone-number chat, each holding message
+    /// `m` from that person, with `edit` applied to each copy.
+    fn both_copies(edit: impl Fn(&mut Message, &str)) -> Archive {
+        let archive = Archive::in_memory().unwrap();
+        for chat in ["1@s.whatsapp.net", "9@lid"] {
+            archive.ensure_chat(chat, "Fixture").unwrap();
+            let mut row = message(chat, "m", 100, false);
+            edit(&mut row, chat);
+            archive.insert_message(&row, None).unwrap();
+        }
+        archive
+    }
+
+    fn reacted(sender: &str, emoji: &str) -> crate::model::Reaction {
+        crate::model::Reaction {
+            sender: sender.into(),
+            from_me: false,
+            emoji: emoji.into(),
+        }
+    }
+
+    #[test]
+    fn a_privacy_id_merge_keeps_one_reaction_per_person() {
+        let archive = both_copies(|row, chat| {
+            row.reactions = vec![reacted(chat, if chat == "9@lid" { "B" } else { "A" })];
+        });
+        archive.put_lid("9", "1").unwrap();
+        assert_eq!(
+            archive
+                .message("1@s.whatsapp.net", "m")
+                .unwrap()
+                .unwrap()
+                .reactions,
+            [reacted("1@s.whatsapp.net", "A")]
+        );
+    }
+
+    /// The phone-number copy saw a reaction removed that the privacy-id
+    /// copy still holds; the merge keeps the copy it keeps.
+    #[test]
+    fn a_privacy_id_merge_does_not_bring_back_a_removed_reaction() {
+        let archive = both_copies(|row, chat| {
+            row.reactions = vec![reacted("5@s.whatsapp.net", "A")];
+            if chat == "9@lid" {
+                row.reactions.push(reacted("6@s.whatsapp.net", "X"));
+            }
+        });
+        archive.put_lid("9", "1").unwrap();
+        assert_eq!(
+            archive
+                .message("1@s.whatsapp.net", "m")
+                .unwrap()
+                .unwrap()
+                .reactions,
+            [reacted("5@s.whatsapp.net", "A")]
+        );
+    }
+
+    /// A view-once message is final on a linked device: an older copy filed
+    /// as a plain attachment does not replace it.
+    #[test]
+    fn a_privacy_id_merge_keeps_a_view_once_placeholder() {
+        let once = Content::PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: None,
+        };
+        let archive = both_copies(|row, chat| {
+            row.content = if chat == "9@lid" {
+                Content::Image {
+                    motion: None,
+                    caption: None,
+                    media: crate::model::Media {
+                        mime: "image/jpeg".into(),
+                        size: 10,
+                        width: None,
+                        height: None,
+                        album: None,
+                        path: None,
+                        state: Default::default(),
+                    },
+                }
+            } else {
+                once.clone()
+            };
+        });
+        archive.put_lid("9", "1").unwrap();
+        assert_eq!(
+            archive
+                .message("1@s.whatsapp.net", "m")
+                .unwrap()
+                .unwrap()
+                .content,
+            once
+        );
+    }
+
+    /// A merge reads only the copies it has something to settle on, and
+    /// never their raw messages.
+    #[test]
+    fn a_merge_reads_only_the_copies_that_differ() {
+        let archive = both_copies(|row, _| row.id = "same".into());
+        for chat in ["1@s.whatsapp.net", "9@lid"] {
+            let row = Message {
+                content: Content::text(format!("copy in {chat}")),
+                ..message(chat, "different", 100, false)
+            };
+            archive.insert_message(&row, Some(b"raw")).unwrap();
+        }
+        let copies = archive
+            .duplicate_copies("9@lid", "1@s.whatsapp.net")
+            .unwrap();
+        assert_eq!(
+            copies.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["different"]
+        );
+    }
+
+    /// A status keeps its seen state and its downloaded picture when the
+    /// same post arrives again, and the 24-hour prune forgets it.
+    #[test]
+    fn statuses_keep_their_seen_state_and_downloaded_picture() {
+        let archive = super::Archive::in_memory().expect("opens");
+        let mut status = StatusUpdate {
+            id: "status-1".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: Some("Ada".into()),
+            timestamp: 1_700_000_000,
+            from_me: false,
+            content: Content::Image {
+                caption: None,
+                media: crate::model::Media {
+                    mime: "image/jpeg".into(),
+                    size: 10,
+                    width: Some(2),
+                    height: Some(2),
+                    album: None,
+                    path: None,
+                    state: Default::default(),
+                },
+                motion: None,
+            },
+            background: None,
+            viewed: false,
+            download_failed: false,
+        };
+        archive.put_status(&status).expect("stored");
+        archive.mark_status_viewed("status-1").expect("viewed");
+        if let Content::Image { media, .. } = &mut status.content {
+            media.path = Some(std::path::PathBuf::from("/cache/status-1.jpg"));
+        }
+        archive.put_status(&status).expect("updated");
+        // A redelivery without the picture must not drop the downloaded one.
+        let mut again = status.clone();
+        if let Content::Image { media, .. } = &mut again.content {
+            media.path = None;
+        }
+        archive.put_status(&again).expect("redelivered");
+        let stored = archive.status("status-1").expect("read").expect("there");
+        assert!(stored.viewed, "seen state survives");
+        assert_eq!(
+            stored
+                .content
+                .media()
+                .and_then(|media| media.path.as_deref()),
+            Some(std::path::Path::new("/cache/status-1.jpg"))
+        );
+        archive
+            .prune_statuses(stored.timestamp + 1)
+            .expect("pruned");
+        assert!(archive.status("status-1").expect("read").is_none());
+    }
+
+    /// A video status keeps its downloaded clip the way a picture keeps its
+    /// file: storing the path files it, and a redelivery keeps it.
+    #[test]
+    fn a_video_status_keeps_its_downloaded_clip() {
+        let archive = super::Archive::in_memory().expect("opens");
+        let status = StatusUpdate {
+            id: "status-video".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: None,
+            timestamp: 1_700_000_000,
+            from_me: false,
+            content: Content::Video {
+                caption: Some("cheers".into()),
+                media: crate::model::Media {
+                    mime: "video/mp4".into(),
+                    size: 10,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: None,
+                    state: Default::default(),
+                },
+                seconds: Some(12),
+                gif: false,
+                note: false,
+            },
+            background: None,
+            viewed: false,
+            download_failed: false,
+        };
+        archive.put_status(&status).expect("stored");
+        let clip = std::path::Path::new("/cache/status-video.mp4");
+        archive
+            .set_status_media_path("status-video", clip)
+            .expect("filed");
+        archive.put_status(&status).expect("redelivered");
+        let stored = archive
+            .status("status-video")
+            .expect("read")
+            .expect("there");
+        assert_eq!(
+            stored
+                .content
+                .media()
+                .and_then(|media| media.path.as_deref()),
+            Some(clip)
+        );
+    }
+
+    /// Unlinking clears statuses with the rest of the archive, so the next
+    /// number linked into the slot never sees the last one's posts.
+    #[test]
+    fn clearing_the_archive_forgets_statuses() {
+        let archive = super::Archive::in_memory().expect("opens");
+        archive
+            .put_status(&StatusUpdate {
+                id: "status-1".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: None,
+                timestamp: 1_700_000_000,
+                from_me: false,
+                content: Content::text("hello"),
+                background: None,
+                viewed: false,
+                download_failed: false,
+            })
+            .expect("stored");
+        archive.clear().expect("cleared");
+        assert!(archive.statuses().expect("read").is_empty());
+    }
+
+    /// A status filed under a privacy id joins the phone-number poster once
+    /// the mapping is learned.
+    #[test]
+    fn learning_a_lid_mapping_moves_statuses_to_the_phone_number() {
+        let archive = super::Archive::in_memory().expect("opens");
+        archive
+            .put_status(&StatusUpdate {
+                id: "status-1".into(),
+                sender: "42@lid".into(),
+                sender_name: None,
+                timestamp: 1_700_000_000,
+                from_me: false,
+                content: Content::text("hello"),
+                background: None,
+                viewed: false,
+                download_failed: false,
+            })
+            .expect("stored");
+        archive.put_lid("42", "15550000001").expect("mapped");
+        let sender = archive.statuses().expect("read")[0].sender.clone();
+        assert_eq!(sender, "15550000001@s.whatsapp.net");
+    }
 }
 
 #[cfg(test)]
@@ -5392,6 +8223,7 @@ mod sticker_tests {
                     state: MediaState::Idle,
                 },
                 animated: false,
+                audio: None,
             },
             status: Delivery::None,
             delivered_at: None,
@@ -5404,6 +8236,23 @@ mod sticker_tests {
             forwarded: false,
             thumbnail: None,
         }
+    }
+
+    #[test]
+    fn clearing_the_archive_forgets_stickers_and_pins() {
+        let archive = Archive::in_memory().unwrap();
+        archive
+            .upsert_phone_sticker("aa", b"one", 100, 0.5)
+            .unwrap();
+        archive.pin("1@s.whatsapp.net", "m", 100, 9_000).unwrap();
+        archive.clear().unwrap();
+        assert!(archive.phone_stickers().unwrap().is_empty());
+        assert!(
+            archive
+                .pinned_ids("1@s.whatsapp.net", 200)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -5846,6 +8695,7 @@ mod media_path_tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    audio: None,
                 },
             ),
             (
@@ -5967,5 +8817,181 @@ mod media_path_tests {
             ids(archive.media_docs_links(chat, 2).expect("rows")),
             ["link"]
         );
+    }
+
+    #[test]
+    fn communities_round_trip_nest_preserve_failed_lookups_and_clear_on_unlink() {
+        let archive = Archive::in_memory().expect("opens");
+        archive.ensure_chat("comm-1@g.us", "Rust Berlin").unwrap();
+        archive.ensure_chat("ann-1@g.us", "Announcements").unwrap();
+        archive.ensure_chat("sub-1@g.us", "Async WG").unwrap();
+        archive.ensure_chat("sub-2@g.us", "GUI WG").unwrap();
+        archive
+            .ensure_chat("external-sub@g.us", "Outside Snapshot")
+            .unwrap();
+        archive
+            .set_group_community_meta("external-sub@g.us", Some("comm-ext@g.us"), false, false)
+            .unwrap();
+
+        let make_sg = |id: &str, name: &str, is_default: bool| crate::model::CommunitySubgroup {
+            id: id.into(),
+            name: name.into(),
+            participant_count: Some(12),
+            is_default_sub_group: is_default,
+            is_general_chat: false,
+            is_hidden_group: false,
+        };
+        let initial = crate::model::CommunityInfo {
+            id: "comm-1@g.us".into(),
+            name: "Rust Berlin".into(),
+            description: Some("Systems programming".into()),
+            participant_count: Some(42),
+            subgroups: vec![
+                make_sg("sub-1@g.us", "Async WG", false),
+                make_sg("ann-1@g.us", "Announcements", true),
+                make_sg("sub-2@g.us", "GUI WG", false),
+            ],
+        };
+
+        // Must nest inside an outer worker batch without failing on transactions.
+        archive.begin_batch().unwrap();
+        archive
+            .save_communities(&[(initial.clone(), true)])
+            .unwrap();
+        archive.end_batch().unwrap();
+
+        let loaded = archive.communities().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Rust Berlin");
+        assert_eq!(
+            loaded[0].description.as_deref(),
+            Some("Systems programming")
+        );
+        // Announcements are returned first.
+        assert_eq!(loaded[0].subgroups[0].id, "ann-1@g.us");
+        assert!(archive.is_community("comm-1@g.us"));
+        assert!(!archive.is_community("ann-1@g.us"));
+        assert!(!archive.is_community("sub-1@g.us"));
+        assert!(
+            archive
+                .chat("comm-1@g.us")
+                .unwrap()
+                .unwrap()
+                .is_parent_group
+        );
+        let ann = archive.chat("ann-1@g.us").unwrap().unwrap();
+        assert_eq!(ann.parent_group_jid.as_deref(), Some("comm-1@g.us"));
+        assert!(ann.is_default_sub_group);
+
+        // A transient `get_subgroups` failure (`subgroups_loaded = false`) preserves
+        // cached subgroups and chat links instead of wiping them.
+        let mut failed_lookup = initial.clone();
+        failed_lookup.subgroups.clear();
+        archive.save_communities(&[(failed_lookup, false)]).unwrap();
+        let after_failed = archive.communities().unwrap();
+        assert_eq!(after_failed[0].subgroups.len(), 3);
+        assert_eq!(
+            archive
+                .chat("sub-2@g.us")
+                .unwrap()
+                .unwrap()
+                .parent_group_jid
+                .as_deref(),
+            Some("comm-1@g.us")
+        );
+
+        // A successful refresh removing `sub-2@g.us` clears its stale link in `chats`
+        // without disturbing links for communities outside the snapshot.
+        let mut pruned = initial.clone();
+        pruned.subgroups.retain(|sg| sg.id != "sub-2@g.us");
+        archive.save_communities(&[(pruned, true)]).unwrap();
+        let sub2 = archive.chat("sub-2@g.us").unwrap().unwrap();
+        assert_eq!(sub2.parent_group_jid, None);
+        assert!(!sub2.is_default_sub_group);
+        let external = archive.chat("external-sub@g.us").unwrap().unwrap();
+        assert_eq!(external.parent_group_jid.as_deref(), Some("comm-ext@g.us"));
+
+        // Inserting a community parent chat row AFTER `save_communities` still marks it
+        // as a non-sendable parent container regardless of insertion order.
+        let late_parent = crate::model::CommunityInfo {
+            id: "comm-late@g.us".into(),
+            name: "Late Parent".into(),
+            description: None,
+            participant_count: Some(5),
+            subgroups: Vec::new(),
+        };
+        archive.save_communities(&[(late_parent, true)]).unwrap();
+        let late_chat = Chat::new("comm-late@g.us".into(), "Late Parent".into());
+        archive.upsert_chat(&late_chat).unwrap();
+        let loaded_late = archive.chat("comm-late@g.us").unwrap().unwrap();
+        assert!(loaded_late.is_parent_group);
+        assert!(!loaded_late.can_send());
+
+        // Unlinking clears both community tables completely.
+        archive.clear().unwrap();
+        assert!(archive.communities().unwrap().is_empty());
+        let remaining_subgroups: i64 = archive
+            .connection
+            .query_row("SELECT COUNT(*) FROM community_subgroups", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_subgroups, 0);
+    }
+
+    /// A new subject, from a rename made here or from the group's metadata,
+    /// reaches the cached communities: their groups, and themselves even
+    /// without a chat of their own.
+    #[test]
+    fn a_renamed_group_is_renamed_in_its_community() {
+        let archive = Archive::in_memory().expect("opens");
+        archive.ensure_chat("sub@g.us", "Old group").unwrap();
+        archive
+            .save_communities(&[(
+                crate::model::CommunityInfo {
+                    id: "comm@g.us".into(),
+                    name: "Old community".into(),
+                    description: None,
+                    participant_count: None,
+                    subgroups: vec![crate::model::CommunitySubgroup {
+                        id: "sub@g.us".into(),
+                        name: "Old group".into(),
+                        participant_count: None,
+                        is_default_sub_group: false,
+                        is_general_chat: false,
+                        is_hidden_group: false,
+                    }],
+                },
+                true,
+            )])
+            .unwrap();
+        let names = || {
+            let communities = archive.communities().unwrap();
+            (
+                communities[0].name.clone(),
+                communities[0].subgroups[0].name.clone(),
+            )
+        };
+        assert!(archive.rename_chat("sub@g.us", "Renamed here").unwrap());
+        assert_eq!(names(), ("Old community".into(), "Renamed here".into()));
+        assert!(
+            archive
+                .set_group_info("sub@g.us", Some("Renamed there"), &[], false)
+                .unwrap()
+        );
+        assert!(
+            archive
+                .set_group_info("comm@g.us", Some("New community"), &[], false)
+                .unwrap()
+        );
+        assert_eq!(names(), ("New community".into(), "Renamed there".into()));
+
+        // Metadata without a subject, or with the one known, changes nothing.
+        for name in [None, Some(" "), Some("Renamed there")] {
+            assert!(
+                !archive
+                    .set_group_info("sub@g.us", name, &[], false)
+                    .unwrap()
+            );
+        }
+        assert_eq!(names(), ("New community".into(), "Renamed there".into()));
     }
 }

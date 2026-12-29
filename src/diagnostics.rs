@@ -16,6 +16,12 @@ pub fn protocol_summary(message: &str) -> Cow<'static, str> {
         summary
     } else if let Some(summary) = app_state_summary(message) {
         summary
+    } else if let Some(summary) = receive_summary(message) {
+        summary
+    } else if let Some(summary) = decrypt_summary(message) {
+        summary.into()
+    } else if let Some(summary) = mlow_summary(message) {
+        summary
     } else {
         "protocol diagnostic (private details omitted)".into()
     }
@@ -62,6 +68,205 @@ fn app_state_summary(message: &str) -> Option<Cow<'static, str>> {
         return Some(format!("app-state {wire} {stage}").into());
     }
     None
+}
+
+/// Names a stage of the receive pipeline (offline resume, the inbound
+/// queues, the transport), keeping only the counts the library put in it.
+///
+/// These are what show why a link that connected stops delivering: a backlog
+/// that overflows a chat's queue, is redelivered and overflows again, or a
+/// reader left waiting on a stalled worker.
+fn receive_summary(message: &str) -> Option<Cow<'static, str>> {
+    if let Some(rest) = message.strip_prefix("Resume armed: total=") {
+        let (total, rest) = leading_number(rest)?;
+        let batch = rest.strip_prefix(", requesting first batch of ")?;
+        let (batch, rest) = leading_number(batch)?;
+        return rest.is_empty().then(|| {
+            format!("offline resume armed: {total} item(s), first batch of {batch}").into()
+        });
+    }
+    if let Some(rest) = message.strip_prefix("Offline resume interrupted at ") {
+        let (delivered, rest) = leading_number(rest)?;
+        let (total, rest) = leading_number(rest.strip_prefix(" of ")?)?;
+        return rest.starts_with(" item(s);").then(|| {
+            format!("offline resume interrupted at {delivered} of {total} item(s)").into()
+        });
+    }
+    if let Some(rest) = message.strip_prefix("Offline sync timed out after ") {
+        let rest = &rest[rest.find(" (processed ")? + " (processed ".len()..];
+        let (processed, rest) = leading_number(rest)?;
+        let (total, rest) = leading_number(rest.strip_prefix(" of ")?)?;
+        return rest.starts_with(" items)").then(|| {
+            format!("offline sync timed out (processed {processed} of {total} items)").into()
+        });
+    }
+    if let Some(rest) = message.strip_prefix("Failed to enqueue message for processing: ") {
+        return Some(match rest {
+            "sending into a full channel" => "could not queue a message (lane full)".into(),
+            "sending into a closed channel" => "could not queue a message (lane closed)".into(),
+            _ => "could not queue a message".into(),
+        });
+    }
+    if let Some(rest) = message.strip_prefix("Message-processing permit not acquired after ") {
+        let (seconds, rest) = leading_number(rest)?;
+        let active = match rest.strip_prefix("s (drain_active=")? {
+            rest if rest.starts_with("true)") => "true",
+            rest if rest.starts_with("false)") => "false",
+            _ => return None,
+        };
+        return Some(
+            format!(
+                "message-processing permit still waiting after {seconds} s (drain active: {active})"
+            )
+            .into(),
+        );
+    }
+    if let Some(rest) = message.strip_prefix("Transport disconnected: ") {
+        // Only the reason's kind: a close frame's text and a read error's
+        // message are the server's and the system's words, not ours.
+        let kind = if rest.starts_with("server close frame") {
+            "server close frame"
+        } else if rest.starts_with("stream ended") {
+            "stream ended"
+        } else if rest.starts_with("read error") {
+            "read error"
+        } else {
+            "unknown"
+        };
+        return Some(format!("transport disconnected ({kind}); reconnecting").into());
+    }
+    if let Some(rest) = message.strip_prefix("Message processing took ") {
+        // `{:.1}s (MAX_MESSAGE_DELAY is {}s)`, matched to its end.
+        let (whole, rest) = leading_number(rest)?;
+        let tenth = rest.strip_prefix('.')?.chars().next()?.to_digit(10)?;
+        let rest = rest[2..].strip_prefix("s (MAX_MESSAGE_DELAY is ")?;
+        let (_, rest) = leading_number(rest)?;
+        return (rest == "s)").then(|| format!("message processing took {whole}.{tenth} s").into());
+    }
+    [
+        (
+            "Inbound queue overloaded; draining before reconnect",
+            "inbound queue overloaded; draining before reconnect",
+        ),
+        (
+            "Transport event channel closed; reconnecting",
+            "transport event channel closed; reconnecting",
+        ),
+        (
+            "Transport ACK queue exhausted; recycling connection",
+            "transport ACK queue exhausted; recycling connection",
+        ),
+        (
+            "Transport ACK byte budget exhausted; recycling connection",
+            "transport ACK byte budget exhausted; recycling connection",
+        ),
+        (
+            "Offline sync wait ended with its connection",
+            "offline sync wait ended with its connection",
+        ),
+        (
+            "Drain finisher still running ",
+            "drain finisher still running after the offline sync timeout",
+        ),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| message.starts_with(prefix))
+    .map(|(_, summary)| summary.into())
+}
+
+/// Names why a message could not be opened, and whether another copy was asked
+/// for. The library's lines carry ids and message references, so only the
+/// fixed phrase in each is matched and nothing of the line is kept.
+fn decrypt_summary(message: &str) -> Option<&'static str> {
+    [
+        (
+            "MAC verification failed",
+            "could not decrypt a message (MAC mismatch)",
+        ),
+        (
+            "Received message from untrusted identity: ",
+            "a sender's security key changed",
+        ),
+        (
+            "No session found for ",
+            "could not decrypt a message (no session)",
+        ),
+        (
+            " due to InvalidPreKeyId",
+            "could not decrypt a message (unknown prekey)",
+        ),
+        (
+            "Companion prekey message with an unverifiable ADV identity",
+            "could not verify a sender's linked device",
+        ),
+        (
+            "High retry count (",
+            "a message still cannot be decrypted after several retries",
+        ),
+        (
+            "Failed to send retry receipt for message ",
+            "could not ask the sender for a message again",
+        ),
+        (
+            "Sending PDO placeholder resend request for message ",
+            "asked the phone for a message that could not be decrypted",
+        ),
+        (
+            "Failed to send PDO request for message ",
+            "could not ask the phone for a message",
+        ),
+        (
+            "PDO response WebMessageInfo missing message content",
+            "the phone answered without the message",
+        ),
+        (
+            "Dispatching PDO-recovered message ",
+            "the phone sent a message that could not be decrypted",
+        ),
+        (
+            "Key bundle present but rejected for ",
+            "a device's new keys were rejected; message not sent again",
+        ),
+    ]
+    .into_iter()
+    .find(|(phrase, _)| message.contains(phrase))
+    .map(|(_, summary)| summary)
+}
+
+/// Names what the peer's voice codec changed to when the MLow decoder starts dropping its frames:
+/// the frame's count, which of the decoder's three limits it broke, the value, and its TOC byte.
+/// The peer's audio is silent from there on, and that dimension is what an upstream report needs.
+fn mlow_summary(message: &str) -> Option<Cow<'static, str>> {
+    let rest = message.strip_prefix("mlow: dropping out-of-operating-point frame #")?;
+    let (count, rest) = leading_number(rest)?;
+    let rest = rest.strip_prefix(" (")?;
+    let (dimension, rest) = ["rate", "low_rate", "frame_ms"]
+        .into_iter()
+        .find_map(|name| Some((name, rest.strip_prefix(name)?.strip_prefix('=')?)))?;
+    let (value, rest) = leading_number(rest)?;
+    // Exactly two hex digits closing the parenthesis, or the line is not the one recognised.
+    let rest = rest.strip_prefix(", TOC 0x")?;
+    let (toc, rest) = (rest.get(..2)?, rest.get(2..)?);
+    if !toc.bytes().all(|byte| byte.is_ascii_hexdigit()) || !rest.starts_with(')') {
+        return None;
+    }
+    let toc = u8::from_str_radix(toc, 16).ok()?;
+    Some(
+        format!(
+            "MLow frame #{count} dropped outside the decoder's operating point \
+             ({dimension}={value}, TOC 0x{toc:02x}); the peer's audio is silent while this lasts"
+        )
+        .into(),
+    )
+}
+
+/// The decimal number `text` starts with, rebuilt from its digits, and what
+/// follows it.
+fn leading_number(text: &str) -> Option<(u64, &str)> {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    Some((text[..end].parse().ok()?, &text[end..]))
 }
 
 /// Names why a connection attempt failed, from the phrases whatsapp-rust and
@@ -174,6 +379,63 @@ pub fn is_protocol_target(target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decrypt_failure_names_its_kind_and_nothing_else() {
+        for (message, summary) in [
+            (
+                "MAC verification failed",
+                "could not decrypt a message (MAC mismatch)",
+            ),
+            (
+                "[msg:3EB0PRIVATE] No session found for msg message from 15550002222@s.whatsapp.net. \
+                 Sending retry receipt to request session establishment.",
+                "could not decrypt a message (no session)",
+            ),
+            (
+                "[msg:3EB0PRIVATE] Decryption failed for pkmsg message from 100000000001@lid \
+                 due to InvalidPreKeyId. ",
+                "could not decrypt a message (unknown prekey)",
+            ),
+            (
+                "Sending PDO placeholder resend request for message 3EB0PRIVATE from \
+                 100000000001@lid in 100000000001@lid to 15550001111@s.whatsapp.net",
+                "asked the phone for a message that could not be decrypted",
+            ),
+            (
+                "Dispatching PDO-recovered message 3EB0PRIVATE from 100000000001@lid via phone \
+                 (request_id=PRIVATE)",
+                "the phone sent a message that could not be decrypted",
+            ),
+        ] {
+            assert_eq!(protocol_summary(message), summary);
+        }
+    }
+
+    #[test]
+    fn an_mlow_frame_outside_the_operating_point_keeps_only_what_names_it() {
+        let message = "mlow: dropping out-of-operating-point frame #100 (low_rate=1, TOC 0x5c); \
+                       the decoder runs 16kHz / low_rate=0 / 20-120ms";
+        assert_eq!(
+            protocol_summary(message),
+            "MLow frame #100 dropped outside the decoder's operating point (low_rate=1, \
+             TOC 0x5c); the peer's audio is silent while this lasts"
+        );
+        for unknown in [
+            "mlow: dropping out-of-operating-point frame #1 (jid=12345, TOC 0x5c)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=abc, TOC 0x5c)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0xzz)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x5c0)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x5c",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x+5)",
+        ] {
+            assert_eq!(
+                protocol_summary(unknown),
+                "protocol diagnostic (private details omitted)",
+                "{unknown}"
+            );
+        }
+    }
 
     const SW: &str = "https://web.whatsapp.com/sw.js";
 
@@ -379,6 +641,97 @@ mod tests {
             protocol_summary("Snapshot 12345@s.whatsapp.net v253 MAC mismatch over 31 records"),
             "protocol diagnostic (private details omitted)",
         );
+    }
+
+    #[test]
+    fn receive_pipeline_lines_keep_only_their_counts() {
+        let cases = [
+            (
+                "Resume armed: total=412, requesting first batch of 100",
+                "offline resume armed: 412 item(s), first batch of 100",
+            ),
+            (
+                "Offline resume interrupted at 64 of 412 item(s); the undelivered backlog was never acked and the server redelivers it",
+                "offline resume interrupted at 64 of 412 item(s)",
+            ),
+            (
+                "Offline sync timed out after 60s (processed 10 of 412 items); marking sync complete",
+                "offline sync timed out (processed 10 of 412 items)",
+            ),
+            (
+                "Inbound queue overloaded; draining before reconnect (chat bytes available: 1024, ACK bytes available: 2048)",
+                "inbound queue overloaded; draining before reconnect",
+            ),
+            (
+                "Failed to enqueue message for processing: sending into a full channel",
+                "could not queue a message (lane full)",
+            ),
+            (
+                "Failed to enqueue message for processing: sending into a closed channel",
+                "could not queue a message (lane closed)",
+            ),
+            (
+                "Message-processing permit not acquired after 10s (drain_active=true); a stanza worker or drain flush may be stalled",
+                "message-processing permit still waiting after 10 s (drain active: true)",
+            ),
+            (
+                "Transport disconnected: server close frame (code 1000: secret 12345@s.whatsapp.net); reconnecting.",
+                "transport disconnected (server close frame); reconnecting",
+            ),
+            (
+                "Transport disconnected: read error: 12345@s.whatsapp.net; reconnecting.",
+                "transport disconnected (read error); reconnecting",
+            ),
+            (
+                "Transport disconnected: stream ended (EOF); reconnecting.",
+                "transport disconnected (stream ended); reconnecting",
+            ),
+            (
+                "Transport event channel closed; reconnecting.",
+                "transport event channel closed; reconnecting",
+            ),
+            (
+                "Transport ACK queue exhausted; recycling connection",
+                "transport ACK queue exhausted; recycling connection",
+            ),
+            (
+                "Transport ACK byte budget exhausted; recycling connection",
+                "transport ACK byte budget exhausted; recycling connection",
+            ),
+            (
+                "Message processing took 31.5s (MAX_MESSAGE_DELAY is 30s)",
+                "message processing took 31.5 s",
+            ),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(protocol_summary(message), expected, "{message}");
+        }
+        // A count that is not a plain number gives no summary of its own.
+        assert_eq!(
+            protocol_summary(
+                "Resume armed: total=12345@s.whatsapp.net, requesting first batch of 1"
+            ),
+            "protocol diagnostic (private details omitted)",
+        );
+        assert_eq!(
+            protocol_summary("Failed to enqueue message for processing: 12345@s.whatsapp.net"),
+            "could not queue a message",
+        );
+        // A duration is copied only when the whole line is the library's.
+        for message in [
+            "Message processing took 5491134567890@s.whatsapp.net",
+            "Message processing took 31.5s junk",
+            "Message processing took 31.5s (MAX_MESSAGE_DELAY is 30s) 12345@s.whatsapp.net",
+            "Message processing took 31s (MAX_MESSAGE_DELAY is 30s)",
+            "Message processing took 31.55s (MAX_MESSAGE_DELAY is 30s)",
+            "Message processing took 31.5s (MAX_MESSAGE_DELAY is 12345@s.whatsapp.net)",
+        ] {
+            assert_eq!(
+                protocol_summary(message),
+                "protocol diagnostic (private details omitted)",
+                "{message}",
+            );
+        }
     }
 
     #[test]

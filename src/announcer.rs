@@ -55,7 +55,7 @@ pub struct Announcer {
 }
 
 pub fn announcer_id(slot: usize) -> egui::Id {
-    egui::Id::new(("announcer", slot))
+    egui::Id::unique(("announcer", slot))
 }
 
 impl Announcer {
@@ -68,6 +68,13 @@ impl Announcer {
                 .retain(|(category, _, at)| fresh(*category, *at, now));
             self.queue.push((category, text, now));
         }
+    }
+
+    /// Drops `text` from the queue before it is spoken, when what it said
+    /// no longer holds.
+    pub fn retract(&mut self, category: Category, text: &str) {
+        self.queue
+            .retain(|(queued, said, _)| *queued != category || said != text);
     }
 
     /// Drops the private text waiting to be spoken and empties the slots
@@ -167,6 +174,18 @@ mod tests {
                 *at = at.checked_sub(by).unwrap_or(*at);
             }
         }
+    }
+
+    #[test]
+    fn a_retracted_error_is_not_spoken() {
+        let mut announcer = Announcer::default();
+        announcer.say(Category::Error, "Phone silent");
+        announcer.say(Category::Toast, "Phone silent");
+        announcer.say(Category::Error, "Could not send");
+        announcer.retract(Category::Error, "Phone silent");
+        frame(&mut announcer, true);
+        // The toast with the same words stays.
+        assert_eq!(announcer.spoken()[0], "Could not send. Phone silent");
     }
 
     #[test]

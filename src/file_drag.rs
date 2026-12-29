@@ -47,10 +47,16 @@ pub fn start(
     let path = path.to_owned();
     #[cfg(windows)]
     {
-        let _ = window;
-        windows::start(&path).map_err(|error| Failure::Native(error.to_string()))?;
-        ctx.request_repaint();
-        Ok(())
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = window
+            .window_handle()
+            .map_err(|error| Failure::Native(error.to_string()))?
+            .as_raw();
+        let RawWindowHandle::Win32(handle) = handle else {
+            return Err(Failure::Unsupported);
+        };
+        windows::start(handle.hwnd.get(), path, ctx.clone())
+            .map_err(|error| Failure::Native(error.to_string()))
     }
     #[cfg(target_os = "macos")]
     {
@@ -111,9 +117,6 @@ pub fn start(
                     (xlib.XUngrabPointer)(display.as_ptr().cast(), x11_dl::xlib::CurrentTime);
                     (xlib.XFlush)(display.as_ptr().cast());
                 }
-                // Our implicit grab is gone even if the helper fails to start.
-                ctx.stop_dragging();
-                ctx.input_mut(|input| input.pointer = Default::default());
                 x11::start(
                     handle.window.try_into().map_err(|_| Failure::Unsupported)?,
                     path,
@@ -132,18 +135,18 @@ pub fn start(
 
 pub fn take_failure(ctx: &egui::Context) -> Option<Failure> {
     ctx.data_mut(|data| {
-        let id = egui::Id::new("attachment-drag-failure");
+        let id = egui::Id::unique("attachment-drag-failure");
         let failure = data.get_temp(id);
         data.remove::<Failure>(id);
         failure
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn report_failure(ctx: &egui::Context, error: impl ToString) {
     ctx.data_mut(|data| {
         data.insert_temp(
-            egui::Id::new("attachment-drag-failure"),
+            egui::Id::unique("attachment-drag-failure"),
             Failure::Native(error.to_string()),
         )
     });

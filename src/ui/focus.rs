@@ -1,5 +1,5 @@
 //! Deliberate Tab navigation for the main chat view. Message text and chat rows
-//! remain pointer/accessibility targets; phone links join the primary cycle, and
+//! remain pointer/accessibility targets; phone links and mentions join the primary cycle, and
 //! the message list as a whole is one stop.
 
 use egui::{Context, FocusDirection, Id, Response};
@@ -11,7 +11,13 @@ pub enum Stop {
     Send,
     Attach,
     Emoji,
-    PhoneLink(u32),
+    /// Staged-file review: the file strip and its controls.
+    ReviewFile(usize),
+    ReviewRemove(usize),
+    ReviewAdd,
+    ReviewEdit,
+    ReviewClose,
+    MessageLink(u32),
     /// The chat header's Search, then the search pane's controls in reading
     /// order. The arrows walk its results from the field.
     ChatSearch,
@@ -19,11 +25,15 @@ pub enum Stop {
     ChatSearchDate,
     ChatSearchField,
     ChatSearchDay,
+    /// Show older matches, under a list that was cut.
+    ChatSearchMore,
     /// The info panel's close or back button, then its buttons and tabs
     /// in reading order. Its members, pictures, documents and links are
     /// pointer and accessibility targets, like chat rows.
     InfoClose,
     InfoControl(u8),
+    /// The link that asks the phone for an empty or short chat's history.
+    HistoryLink,
     /// The open chat's message list: one stop, the arrows walk its messages.
     Messages,
     /// The rail on the left, top to bottom, then the list header's Back
@@ -31,12 +41,16 @@ pub enum Stop {
     /// list is hidden, and keeps Hide the chat list's place in the order.
     Chats,
     Calls,
+    Updates,
+    Communities,
+    AllUnread,
     Starred,
     Archived,
     Locked,
     Settings,
     Profile,
     Back,
+    ClearCallLog,
     NewChat,
     Sidebar,
     Search,
@@ -52,6 +66,10 @@ pub enum Stop {
     /// One chip in the label row, by its position among the labels.
     Label(u8),
     ManageLabels,
+    /// Interactive controls inside the Communities list and overview pane.
+    CommunityBack,
+    CommunityList(u16),
+    CommunityOverview(u16),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +86,7 @@ struct Order {
 }
 
 fn order_id() -> Id {
-    Id::new("main-chat-tab-order")
+    Id::unique("main-chat-tab-order")
 }
 
 /// Attach a semantic position to an enabled main-view control. Using the real
@@ -95,21 +113,21 @@ impl TabStop for Response {
     }
 }
 
-/// Register each phone link in draw order so Tab can reach every link,
+/// Register each inline link in draw order so Tab can reach every link,
 /// including multiple wrapped hit regions in a conversation.
-pub(crate) fn phone_link(response: Response) -> Response {
+pub(crate) fn message_link(response: Response) -> Response {
     let index = response.ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Order>(order_id())
             .controls
             .iter()
             .filter_map(|(stop, _)| match stop {
-                Stop::PhoneLink(index) => Some(*index),
+                Stop::MessageLink(index) => Some(*index),
                 _ => None,
             })
             .max()
             .map_or(0, |index| index.saturating_add(1))
     });
-    response.tab_stop(Stop::PhoneLink(index))
+    response.tab_stop(Stop::MessageLink(index))
 }
 
 /// The widget last registered for `stop`, such as an icon button without
@@ -120,6 +138,33 @@ pub(crate) fn control(ctx: &Context, stop: Stop) -> Option<Id> {
         .controls
         .into_iter()
         .find_map(|(known, id)| (known == stop).then_some(id))
+}
+
+/// Remembers an icon button by its tooltip, so a scripted demo can find a
+/// button that paints no text where it was last drawn.
+#[cfg(any(test, feature = "demo"))]
+pub(crate) fn name_button(ctx: &Context, tooltip: &str, id: Id) {
+    if tooltip.is_empty() {
+        return;
+    }
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<std::collections::HashMap<String, Id>>(buttons_id())
+            .insert(tooltip.to_owned(), id);
+    });
+}
+
+/// The icon button last drawn with `tooltip`, if any.
+#[cfg(any(test, feature = "demo"))]
+pub(crate) fn named_button(ctx: &Context, tooltip: &str) -> Option<Id> {
+    ctx.data(|data| {
+        data.get_temp::<std::collections::HashMap<String, Id>>(buttons_id())
+            .and_then(|buttons| buttons.get(tooltip).copied())
+    })
+}
+
+#[cfg(any(test, feature = "demo"))]
+fn buttons_id() -> Id {
+    Id::unique("demo-icon-buttons")
 }
 
 /// Intercept Tab before any widgets are registered. Merely consuming the key
@@ -205,6 +250,19 @@ pub fn finish(ctx: &Context, active: bool) {
     }
 }
 
+/// Whether `stop` is the focused control this pass.
+pub fn focused(ctx: &Context, stop: Stop) -> bool {
+    let focused = ctx.memory(|memory| memory.focused());
+    ctx.data(|data| {
+        data.get_temp::<Order>(order_id()).is_some_and(|order| {
+            order
+                .controls
+                .iter()
+                .any(|(known, id)| *known == stop && Some(*id) == focused)
+        })
+    })
+}
+
 fn next(controls: &[(Stop, Id)], movement: Move) -> Option<Id> {
     if controls.is_empty() {
         return None;
@@ -244,7 +302,7 @@ mod tests {
     #[test]
     fn navigation_wraps_and_skips_missing_controls_in_both_directions() {
         let controls = [Stop::Composer, Stop::Send, Stop::Search]
-            .map(|stop| (stop, Id::new(format!("{stop:?}"))));
+            .map(|stop| (stop, Id::unique(format!("{stop:?}"))));
         for (from, steps, expected) in [
             (Some(Stop::Composer), 1, 1),
             (Some(Stop::Search), 1, 0),

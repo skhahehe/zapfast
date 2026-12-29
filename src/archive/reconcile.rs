@@ -1,6 +1,6 @@
 //! Message metadata follows a chat's privacy id into its phone-number chat.
 
-use rusqlite::{Transaction, params};
+use rusqlite::params;
 
 use super::{Archive, Result};
 
@@ -10,7 +10,7 @@ impl Archive {
     /// A missing target is allowed only when its source message is also absent
     /// (metadata may arrive first), never when a removal excluded the source.
     pub(super) fn move_message_metadata(
-        transaction: &Transaction<'_>,
+        transaction: &super::Batch<'_>,
         source: &str,
         target: &str,
     ) -> Result<()> {
@@ -45,8 +45,6 @@ impl Archive {
              WHERE excluded.pinned_at > message_pins.pinned_at",
             params![source, target],
         )?;
-        // The old chat's normal purge does not include message_pins.
-        transaction.execute("DELETE FROM message_pins WHERE chat = ?1", [source])?;
         transaction.execute(
             "INSERT OR IGNORE INTO motion_clips (chat, parent, sender, raw)
              SELECT ?2, c.parent,

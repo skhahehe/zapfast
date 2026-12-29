@@ -5,6 +5,7 @@
 use egui::{Align2, CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
+use crate::bidi::{PainterExt as _, ResponseExt as _};
 use crate::i18n::gettext;
 use crate::model::{AccountId, Action};
 use crate::theme::{self, Icon};
@@ -22,7 +23,7 @@ const BELL: f32 = 28.0;
 
 /// Stable id of the switcher button, for tests and the demo.
 pub fn button_id() -> egui::Id {
-    egui::Id::new("account-switcher")
+    egui::Id::unique("account-switcher")
 }
 
 /// Our avatar as the switcher's button. A dot on it says another account has
@@ -30,7 +31,10 @@ pub fn button_id() -> egui::Id {
 pub fn avatar_button(app: &mut App, ui: &mut egui::Ui, size: f32) -> egui::Response {
     let palette = app.palette;
     let me = app.me.clone().unwrap_or_default();
-    let name = app.me_name.clone().unwrap_or_else(|| "You".to_owned());
+    let name = app
+        .me_name
+        .clone()
+        .unwrap_or_else(|| gettext(app.locale, "You").into_owned());
     let picture = app.avatar(&me);
     let label = gettext(app.locale, "Switch account");
     let response = ui
@@ -38,6 +42,8 @@ pub fn avatar_button(app: &mut App, ui: &mut egui::Ui, size: f32) -> egui::Respo
             widgets::clickable_avatar(ui, &palette, &name, &me, size, picture.as_deref(), &label)
         })
         .inner;
+    #[cfg(any(test, feature = "demo"))]
+    super::focus::name_button(ui.ctx(), &label, response.id);
     let elsewhere = app.unread_chat_count_elsewhere();
     if elsewhere > 0 {
         // Ringed in the panel colour so it reads on any picture.
@@ -51,10 +57,37 @@ pub fn avatar_button(app: &mut App, ui: &mut egui::Ui, size: f32) -> egui::Respo
         (None, false) => name.clone(),
     };
     let response = response
-        .on_hover_text(tooltip)
+        .bidi_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(step) = wheel_step(app, ui, &response) {
+        app.actions.push(Action::CycleAccount(step));
+    }
     menu(app, &response);
     response
+}
+
+/// Which way the wheel asks to move among the accounts, with the pointer on
+/// the avatar. A touchpad's gesture and one that began over a pane (a rail
+/// of chats scrolled up to the avatar, say) pass over it.
+fn wheel_step(app: &App, ui: &egui::Ui, response: &egui::Response) -> Option<i8> {
+    if !app.has_several_accounts()
+        || !response.hovered()
+        || app.scrolling.from_trackpad()
+        || app.scroll_route.busy()
+    {
+        return None;
+    }
+    let delta: f32 = ui.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                _ => None,
+            })
+            .sum()
+    });
+    (delta != 0.0).then_some(if delta < 0.0 { 1 } else { -1 })
 }
 
 /// What the switcher lists for one account.
@@ -167,10 +200,12 @@ fn account_row(app: &App, ui: &mut egui::Ui, entry: &Entry) -> Option<RowClick> 
         Vec2::splat(BELL),
     );
     let bell = ui.interact(bell_rect, response.id.with("bell"), Sense::click());
+    #[cfg(any(test, feature = "demo"))]
+    super::focus::name_button(ui.ctx(), &bell_label(app, entry), bell.id);
     theme::reveal_focus(&bell);
     bell.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
+            egui::Role::CheckBox,
             ui.is_enabled(),
             entry.muted,
             gettext(app.locale, "Mute notifications"),
@@ -179,7 +214,7 @@ fn account_row(app: &App, ui: &mut egui::Ui, entry: &Entry) -> Option<RowClick> 
     theme::reveal_focus(&response);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::RadioButton,
+            egui::Role::RadioButton,
             ui.is_enabled(),
             entry.current,
             row_label(app, entry),
@@ -271,7 +306,7 @@ fn account_row(app: &App, ui: &mut egui::Ui, entry: &Entry) -> Option<RowClick> 
         }
     }
     let bell_clicked = bell.clicked();
-    bell.on_hover_text(bell_label(app, entry))
+    bell.bidi_hover_text(bell_label(app, entry))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let clicked = response.clicked();
     if !entry.current {
@@ -350,13 +385,13 @@ pub fn login_choices(app: &mut App, ui: &mut egui::Ui) {
         let remove = (!app.adding_account).then(|| gettext(app.locale, "Remove this account"));
         let width = ui
             .painter()
-            .layout_no_wrap(back.clone(), theme::medium(13.0), palette.link)
+            .bidi_layout_no_wrap(back.clone(), theme::medium(13.0), palette.link)
             .size()
             .x
             + remove.as_ref().map_or(0.0, |remove| {
                 24.0 + ui
                     .painter()
-                    .layout_no_wrap(remove.to_string(), theme::medium(13.0), palette.link)
+                    .bidi_layout_no_wrap(remove.to_string(), theme::medium(13.0), palette.link)
                     .size()
                     .x
             });
@@ -387,7 +422,7 @@ pub fn corner(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let inset = theme::traffic_light_inset(ctx);
-    egui::Area::new(egui::Id::new("account-switcher-corner"))
+    egui::Area::new(egui::Id::unique("account-switcher-corner"))
         .anchor(Align2::LEFT_TOP, vec2(14.0 + inset, 12.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
